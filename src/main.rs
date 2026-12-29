@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         }
         _ => Err(USAGE.to_owned()),
     };
+    journal::flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -66,7 +67,6 @@ fn run() -> Result<(), String> {
         })
         .await;
         journal::line("Sompitra arrêté".into());
-        journal::flush();
         Ok(())
     })
 }
