@@ -1,5 +1,5 @@
 //! Signature AWS version 4, portée par l'en-tête `Authorization`. Les liens signés et les corps signés
-//! par morceaux ne sont pas acceptés : Tafarina ne s'en sert pas.
+//! par morceaux ne sont pas acceptés  (`NotImplemented`).
 
 use hmac::{Hmac, Mac};
 use hyper::HeaderMap;

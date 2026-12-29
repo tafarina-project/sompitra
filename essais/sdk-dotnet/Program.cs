@@ -1,4 +1,4 @@
-// Le contrat avec Tafarina : le même SDK, réglé et appelé comme dans son ObjectStorage.cs.
+// Le contrat avec une application : le SDK AWS pour .NET, réglé et appelé comme le fait Tafarina.
 //   dotnet run -- <adresse> <clé d'accès> <clé secrète>
 using System.Net;
 using System.Security.Cryptography;

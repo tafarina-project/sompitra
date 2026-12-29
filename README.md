@@ -1,13 +1,41 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/marque/sompitra-embleme-inverse.svg" />
+  <img src="docs/marque/sompitra-embleme.svg" alt="" width="96" height="96" />
+</picture>
+
 # Sompitra
+
+**Petit moteur de stockage objet compatible S3, pour les applications qui gardent des fichiers**
+
+[![CI](https://github.com/tafarina-project/sompitra/actions/workflows/ci.yml/badge.svg)](https://github.com/tafarina-project/sompitra/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/github/v/release/tafarina-project/sompitra?label=Version)](https://github.com/tafarina-project/sompitra/releases)
+[![Licence Apache 2.0](https://img.shields.io/badge/Licence-Apache_2.0-00745c)](LICENSE)
+
+</div>
+
+Beaucoup d'applications ne demandent à S3 que trois choses : déposer un fichier, le relire, le supprimer.
+Sompitra fait ces trois choses, dans un seul service, avec un seul dossier à sauvegarder. Il garde les
+fichiers et les rend intacts ; il ne fait rien d'autre. Il est écrit en Rust.
 
 > En malgache, *sompitra* est le silo où l'on garde la récolte.
 
-Petit moteur de stockage objet compatible S3, écrit en Rust, pour les pièces jointes de
-[Tafarina](https://github.com/tafarina-project/tafarina). Il garde des fichiers et les rend intacts ;
-il ne fait rien d'autre.
-
 > **Jeune** : première version, la 0.1.0. Les essais couvrent les arrêts brutaux du service, pas une vraie
 > coupure de courant. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
+
+## Pour quel usage
+
+**Il convient** à une application hébergée chez soi qui range des pièces jointes, des photos, des factures
+ou des rapports, qui garde leurs clés dans sa propre base, et qui parle déjà S3 ou veut s'y préparer.
+
+**Il ne convient pas** s'il faut lister les objets, envoyer de très gros fichiers en plusieurs parties,
+donner des liens signés, servir des fichiers au public ou répliquer sur plusieurs machines. Prendre alors
+un stockage S3 complet, comme [Garage](https://garagehq.deuxfleurs.fr/) ou
+[Versity S3 Gateway](https://github.com/versity/versitygw).
+
+Il a d'abord été écrit pour les pièces jointes de [Tafarina](https://github.com/tafarina-project/tafarina).
+Il n'en dépend pas.
 
 ## Ce qu'il fait
 
@@ -28,19 +56,50 @@ réseau interne, ou derrière un proxy qui porte le HTTPS.
 ## Essayer
 
 ```bash
-docker run -d --name sompitra --read-only --cap-drop ALL -v objets:/data \
-  -e SOMPITRA_ACCESS_KEY=tafarina -e SOMPITRA_SECRET_KEY="$(openssl rand -hex 32)" \
+export CLE_SECRETE="$(openssl rand -hex 32)"    # à garder : l'application en a besoin
+docker run -d --name sompitra --read-only --cap-drop ALL -v objets:/data -p 127.0.0.1:3900:3900 \
+  -e SOMPITRA_BUCKET=fichiers -e SOMPITRA_ACCESS_KEY=mon-application -e SOMPITRA_SECRET_KEY="$CLE_SECRETE" \
   ghcr.io/tafarina-project/sompitra:v0.1.0
 ```
 
-Dans Tafarina, Administration › Messagerie et stockage : adresse `http://sompitra:3900`, région
-`us-east-1`, seau `tafarina`, adressage par chemin, et les deux clés.
+Puis, en Python avec boto3 :
+
+```python
+import os, boto3
+from botocore.config import Config
+
+s3 = boto3.client(
+    "s3", endpoint_url="http://127.0.0.1:3900", region_name="us-east-1",
+    aws_access_key_id="mon-application", aws_secret_access_key=os.environ["CLE_SECRETE"],
+    config=Config(s3={"addressing_style": "path"}),
+)
+s3.put_object(Bucket="fichiers", Key="factures/2026/0042.txt", Body=b"bonjour", ContentType="text/plain")
+print(s3.get_object(Bucket="fichiers", Key="factures/2026/0042.txt")["Body"].read())
+s3.delete_object(Bucket="fichiers", Key="factures/2026/0042.txt")
+```
+
+## Brancher une application
+
+Lui donner l'adresse du service, la région, le seau, les deux clés, et l'**adressage par chemin**
+(`adresse/seau/clé`). Le corps d'un dépôt doit être signé en entier : ni envoi par morceaux signés, ni
+`UNSIGNED-PAYLOAD`.
+
+| Client | Résultat |
+|---|---|
+| SDK AWS pour .NET | Éprouvé à chaque changement, avec `ForcePathStyle = true` et `UseChunkEncoding = false` |
+| boto3 1.45 | `put_object`, `get_object`, `head_object` et `delete_object` marchent. `upload_file` et `upload_fileobj` passent en plusieurs parties à partir de 8 Mo, ce qui est refusé : relever `multipart_threshold` |
+| AWS CLI 2.44 | `aws s3api put-object`, `get-object` et `head-object` marchent. `aws s3 cp` est refusé |
+| rclone 1.76 | Refusé : passer par `sompitra import` et `sompitra export` |
+
+Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreur `NotImplemented`.
+
+## Régler
 
 | Réglage | Défaut | |
 |---|---|---|
 | `SOMPITRA_ACCESS_KEY` | obligatoire | Clé d'accès |
 | `SOMPITRA_SECRET_KEY` | obligatoire | Clé secrète, 32 caractères au moins ; ou `SOMPITRA_SECRET_KEY_FILE`, un fichier qui la contient |
-| `SOMPITRA_BUCKET` | `tafarina` | Nom du seau |
+| `SOMPITRA_BUCKET` | `tafarina` | Nom du seau : en choisir un pour son application |
 | `SOMPITRA_REGION` | `us-east-1` | Région attendue dans les signatures |
 | `SOMPITRA_MAX_OBJECT_MB` | `100` | Taille maximale d'un objet |
 | `SOMPITRA_DATA` | `/data` | Dossier des objets |
@@ -78,7 +137,7 @@ docker build -t sompitra .
 cargo test
 cargo build --release
 python3 essais/robustesse.py target/release/sompitra
-dotnet run --project essais/sdk-tafarina -- http://127.0.0.1:3900 <clé d'accès> <clé secrète>
+dotnet run --project essais/sdk-dotnet -- http://127.0.0.1:3900 <clé d'accès> <clé secrète>
 ```
 
 Les choix et leurs raisons : [ADR-0001](docs/decisions/adr-0001-un-moteur-s3-reduit-au-besoin.md).
