@@ -141,8 +141,9 @@ impl Store {
     /// Le dossier accepte-t-il une écriture ? Pour le contrôle de santé.
     pub fn writable(&self) -> io::Result<()> {
         let probe = self.tmp_path();
-        private_file(&probe)?.write_all(b"ok")?;
-        fs::remove_file(probe)
+        let written = private_file(&probe)?.write_all(b"ok");
+        // Disque plein : le fichier est créé mais ne s'écrit pas. Il s'efface dans tous les cas.
+        written.and(fs::remove_file(probe))
     }
 
     fn tmp_path(&self) -> PathBuf {

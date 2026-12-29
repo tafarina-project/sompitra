@@ -1,5 +1,6 @@
 # Sur chaque pull request et sur main : les tests, puis l'image, éprouvée par le SDK AWS
-# pour .NET, par des requêtes hostiles et par des arrêts brutaux. Rien n'est publié.
+# pour .NET, par des requêtes hostiles, des accès concurrents, des arrêts brutaux et un disque plein.
+# Rien n'est publié.
 # Actions GitHub seulement, épinglées par SHA.
 name: Sompitra
 
@@ -37,11 +38,13 @@ jobs:
           persist-credentials: false
       - name: Image
         run: docker build -t sompitra:essai .
-      - name: Requêtes hostiles et arrêts brutaux
+      - name: Requêtes hostiles, concurrence, arrêts brutaux et disque plein
         run: |
           docker create --name copie sompitra:essai
           docker cp copie:/sompitra "$RUNNER_TEMP/sompitra"
-          python3 essais/robustesse.py "$RUNNER_TEMP/sompitra"
+          sudo mkdir /mnt/petit
+          sudo mount -t tmpfs -o size=30m,mode=1777 tmpfs /mnt/petit
+          python3 essais/robustesse.py "$RUNNER_TEMP/sompitra" /mnt/petit
       - name: Contrat avec le SDK AWS pour .NET
         run: |
           secret=$(openssl rand -hex 32)

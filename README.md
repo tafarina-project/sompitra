@@ -21,8 +21,8 @@ fichiers et les rend intacts ; il ne fait rien d'autre. Il est écrit en Rust.
 
 > En malgache, *sompitra* est le silo où l'on garde la récolte.
 
-> **Jeune** : première version en décembre 2026. Les essais couvrent les arrêts brutaux du service, pas une vraie
-> coupure de courant. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
+> **Jeune** : première version en décembre 2026. Les essais couvrent les arrêts brutaux du service et le disque plein, pas
+> une vraie coupure de courant. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
 
 ## Pour quel usage
 
