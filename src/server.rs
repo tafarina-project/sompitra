@@ -1,6 +1,7 @@
 //! Le service HTTP : cinq opérations S3 (seau et objets, adressage par chemin) et le contrôle de santé.
 
 use std::convert::Infallible;
+use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +16,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::config::Config;
@@ -27,6 +28,8 @@ const MAX_CONNECTIONS: usize = 512;
 const MAX_TRANSFERS: usize = 64;
 /// Un client muet, à la lecture comme à l'écriture, est coupé.
 const IDLE: Duration = Duration::from_secs(30);
+/// Durée de validité d'un contrôle de santé : il écrit sur le disque, et n'importe qui peut le demander.
+const HEALTH_TTL: Duration = Duration::from_secs(1);
 /// Délai laissé aux transferts en cours à l'arrêt du service.
 const DRAIN: Duration = Duration::from_secs(8);
 
@@ -35,6 +38,8 @@ pub struct App {
     store: Store,
     transfers: Arc<Semaphore>,
     requests: AtomicU64,
+    /// Dernier contrôle de santé. Le verrou n'en laisse courir qu'un à la fois.
+    health: Mutex<Option<(Instant, bool)>>,
 }
 
 type Reply = Response<Either<Full<Bytes>, FileBody>>;
@@ -118,14 +123,20 @@ impl From<StoreError> for Failure {
                 "Le contenu reçu diffère de l'empreinte annoncée.",
             );
         }
-        eprintln!("erreur : {e}");
+        log_error(format_args!("{e}"));
         Self::INTERNAL
     }
 }
 
 impl App {
     pub fn new(config: Config, store: Store) -> Self {
-        Self { config, store, transfers: Arc::new(Semaphore::new(MAX_TRANSFERS)), requests: AtomicU64::new(1) }
+        Self {
+            config,
+            store,
+            transfers: Arc::new(Semaphore::new(MAX_TRANSFERS)),
+            requests: AtomicU64::new(1),
+            health: Mutex::new(None),
+        }
     }
 
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
@@ -145,7 +156,9 @@ impl App {
             r
         });
         // `path` est encodé par le client : il ne peut pas porter de retour à la ligne.
-        println!("{id} {method} {path} {} {} ms", reply.status().as_u16(), started.elapsed().as_millis());
+        // `println!` ferait échouer la requête si le journal ne peut plus s'écrire, disque plein par exemple.
+        let _ =
+            writeln!(std::io::stdout(), "{id} {method} {path} {} {} ms", reply.status().as_u16(), started.elapsed().as_millis());
         if let Ok(id) = HeaderValue::from_str(&id) {
             reply.headers_mut().insert("x-amz-request-id", id);
         }
@@ -153,15 +166,26 @@ impl App {
     }
 
     async fn health(self: Arc<Self>) -> Reply {
-        let ok = tokio::task::spawn_blocking(move || self.store.writable()).await;
-        let (status, text) = match ok {
-            Ok(Ok(())) => (StatusCode::OK, "ok\n"),
-            Ok(Err(e)) => {
-                eprintln!("erreur : dossier des objets non accessible en écriture : {e}");
-                (StatusCode::SERVICE_UNAVAILABLE, "stockage indisponible\n")
+        let mut last = self.health.lock().await;
+        let ok = match *last {
+            Some((at, ok)) if at.elapsed() < HEALTH_TTL => ok,
+            _ => {
+                let app = self.clone();
+                let ok = match tokio::task::spawn_blocking(move || app.store.writable()).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
+                        log_error(format_args!("dossier des objets non accessible en écriture : {e}"));
+                        false
+                    }
+                    Err(_) => false,
+                };
+                *last = Some((Instant::now(), ok));
+                ok
             }
-            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "stockage indisponible\n"),
         };
+        drop(last);
+        let (status, text) =
+            if ok { (StatusCode::OK, "ok\n") } else { (StatusCode::SERVICE_UNAVAILABLE, "stockage indisponible\n") };
         let mut r = Response::new(Either::Left(Full::from(text)));
         *r.status_mut() = status;
         r
@@ -279,7 +303,7 @@ impl App {
         let card = match writing.await {
             Ok(result) => result?,
             Err(e) => {
-                eprintln!("erreur : écriture interrompue : {e}");
+                log_error(format_args!("écriture interrompue : {e}"));
                 return Err(Failure::INTERNAL);
             }
         };
@@ -368,6 +392,11 @@ fn asks_unsupported(headers: &HeaderMap) -> bool {
     })
 }
 
+/// Comme `eprintln!`, sans interrompre le service si le journal ne peut plus s'écrire.
+fn log_error(what: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "erreur : {what}");
+}
+
 fn empty(status: StatusCode) -> Reply {
     let mut r = Response::new(Either::Left(Full::default()));
     *r.status_mut() = status;
@@ -393,7 +422,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Outpu
                 Ok((stream, _)) => stream,
                 Err(e) => {
                     // Plus de descripteur libre, par exemple : attendre plutôt que tourner à vide.
-                    eprintln!("erreur : connexion refusée : {e}");
+                    log_error(format_args!("connexion refusée : {e}"));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }

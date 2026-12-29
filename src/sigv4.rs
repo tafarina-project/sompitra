@@ -1,5 +1,5 @@
 //! Signature AWS version 4, portée par l'en-tête `Authorization`. Les liens signés et les corps signés
-//! par morceaux ne sont pas acceptés  (`NotImplemented`).
+//! par morceaux ne sont pas acceptés (`NotImplemented`).
 
 use hmac::{Hmac, Mac};
 use hyper::HeaderMap;
@@ -144,6 +144,11 @@ impl Verifier<'_> {
 
         // L'hôte et tous les en-têtes x-amz-* doivent être signés : un intermédiaire ne peut pas en ajouter.
         let names: Vec<&str> = signed.split(';').collect();
+        // Triés et sans doublon, comme le demande AWS. Un nom répété recopierait sa valeur à chaque fois :
+        // une petite requête, même mal signée, prendrait des centaines de Mo.
+        if !names.is_sorted_by(|a, b| a < b) {
+            return Err(AuthError::Malformed);
+        }
         let covered = |name: &str| names.contains(&name);
         if !covered("host") || headers.keys().any(|k| k.as_str().starts_with("x-amz-") && !covered(k.as_str())) {
             return Err(AuthError::Malformed);
@@ -297,6 +302,12 @@ mod tests {
         let mut non_signe = get_object(GET_SIGNATURE);
         non_signe.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
         assert_eq!(V.verify("GET", "/test.txt", "", &non_signe, NOW), Err(AuthError::BodyHash));
+        for noms in ["host;host;range;x-amz-content-sha256;x-amz-date", "range;host;x-amz-content-sha256;x-amz-date"] {
+            let mut h = get_object(GET_SIGNATURE);
+            let auth = h["authorization"].to_str().unwrap().replace("host;range;x-amz-content-sha256;x-amz-date", noms);
+            h.insert("authorization", auth.parse().unwrap());
+            assert_eq!(V.verify("GET", "/test.txt", "", &h, NOW), Err(AuthError::Malformed), "{noms}");
+        }
         let autre = Verifier { access_key: "autre", ..V };
         assert_eq!(autre.verify("GET", "/test.txt", "", &get_object(GET_SIGNATURE), NOW), Err(AuthError::UnknownKey));
     }

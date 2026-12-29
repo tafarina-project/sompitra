@@ -21,7 +21,7 @@ const MAGIC: &[u8; 8] = b"SOMPITR1";
 /// Empreinte de la description, sa longueur, la marque.
 const TAIL: u64 = 32 + 4 + 8;
 const MAX_CARD: u64 = 16 * 1024;
-const BLOCK: usize = 64 * 1024;
+const BLOCK: usize = 256 * 1024;
 /// Longueur maximale d'une clé, celle de S3.
 pub const MAX_KEY: usize = 1024;
 
@@ -320,21 +320,24 @@ impl Reader {
 
     /// Le bloc suivant, vide à la fin.
     pub fn next_block(&mut self) -> io::Result<Vec<u8>> {
-        let mut block = vec![0u8; self.left.min(BLOCK as u64) as usize];
-        self.file.read_exact(&mut block)?;
-        self.left -= block.len() as u64;
+        let size = self.left.min(BLOCK as u64);
+        let mut block = Vec::with_capacity(size as usize);
+        if (&self.file).take(size).read_to_end(&mut block)? as u64 != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= size;
         Ok(block)
     }
 
     /// Relit tout le contenu, compare son empreinte, puis revient au début.
     pub fn check(&mut self) -> Result<(), StoreError> {
         let mut sha = Sha256::new();
-        loop {
-            let block = self.next_block()?;
-            if block.is_empty() {
-                break;
-            }
-            sha.update(&block);
+        let mut block = vec![0u8; self.left.min(BLOCK as u64) as usize];
+        while self.left > 0 {
+            let size = self.left.min(BLOCK as u64) as usize;
+            self.file.read_exact(&mut block[..size])?;
+            sha.update(&block[..size]);
+            self.left -= size as u64;
         }
         if hex(&sha.finalize()) != self.card.sha256 {
             return Err(StoreError::Damaged("contenu altéré".into()));

@@ -64,7 +64,7 @@ fn run() -> Result<(), String> {
             tokio::select! { _ = term.recv() => (), _ = int.recv() => () }
         })
         .await;
-        println!("Sompitra arrêté");
+        let _ = writeln!(std::io::stdout(), "Sompitra arrêté");
         Ok(())
     })
 }
