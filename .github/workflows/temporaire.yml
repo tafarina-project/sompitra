@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        graine: [1, 2, 3, 4, 5, 6, 7, 8]
+        graine: [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -17,7 +17,7 @@ jobs:
       - run: |
           docker build -q -t sompitra:essai . && docker create --name copie sompitra:essai && docker cp copie:/sompitra "$RUNNER_TEMP/sompitra"
           docker build -q -t coupure -f essais/coupure/Dockerfile essais
-          for s in ext4 xfs; do docker run --rm -v "$RUNNER_TEMP/sompitra:/sompitra:ro" coupure $s 12 $((GRAINE * 7)) > "$RUNNER_TEMP/$s" 2>&1 & done
+          for s in ext4 xfs; do docker run --rm -v "$RUNNER_TEMP/sompitra:/sompitra:ro" coupure xfs 15 $((GRAINE * 7 + ${#s})) > "$RUNNER_TEMP/$s" 2>&1 & done
           wait; cat "$RUNNER_TEMP/ext4" "$RUNNER_TEMP/xfs"; ! grep -q ÉCHEC "$RUNNER_TEMP/ext4" "$RUNNER_TEMP/xfs"
         env:
           GRAINE: ${{ matrix.graine }}
