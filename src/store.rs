@@ -7,7 +7,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::hex;
+use crate::{hex, journal};
 
 const MAGIC: &[u8; 8] = b"SOMPITR1";
 /// Empreinte de la description, sa longueur, la marque.
@@ -75,6 +75,28 @@ pub struct Store {
     _lock: Option<File>,
 }
 
+/// Crée un dossier que seul le compte du service peut ouvrir, quel que soit l'umask.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// Crée un fichier que seul le compte du service peut lire. Échoue s'il existe déjà.
+fn private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Referme aux autres comptes un dossier créé par une ancienne version. Fermé, il protège tout ce qu'il
+/// contient. Certains disques partagés refusent ce changement : le service démarre, et le dit.
+fn close_to_others(dir: &Path) -> io::Result<()> {
+    let mode = fs::metadata(dir)?.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0
+        && let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))
+    {
+        journal::error(format!("{} reste lisible par d'autres comptes : {e}", dir.display()));
+    }
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -83,14 +105,18 @@ impl Store {
     /// Ouvre le dossier pour y écrire : un seul service à la fois. Efface les dépôts interrompus.
     pub fn open(root: &Path) -> io::Result<Self> {
         let store = Self { objects: root.join("objects"), tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None };
-        fs::create_dir_all(&store.tmp)?;
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("lock"))?;
+        private_dir(&store.tmp)?;
+        private_dir(&store.objects)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(root.join("lock"))?;
         lock.try_lock().map_err(|e| match e {
             fs::TryLockError::WouldBlock => io::Error::other("un autre Sompitra se sert déjà de ce dossier"),
             fs::TryLockError::Error(e) => e,
         })?;
+        // Après le verrou : ce dossier est bien le nôtre.
+        close_to_others(&store.tmp)?;
+        close_to_others(&store.objects)?;
         for i in 0..=255u8 {
-            fs::create_dir_all(store.objects.join(hex(&[i])))?;
+            private_dir(&store.objects.join(hex(&[i])))?;
         }
         sync_dir(&store.objects)?;
         sync_dir(root)?;
@@ -115,7 +141,7 @@ impl Store {
     /// Le dossier accepte-t-il une écriture ? Pour le contrôle de santé.
     pub fn writable(&self) -> io::Result<()> {
         let probe = self.tmp_path();
-        File::create_new(&probe)?.write_all(b"ok")?;
+        private_file(&probe)?.write_all(b"ok")?;
         fs::remove_file(probe)
     }
 
@@ -125,7 +151,7 @@ impl Store {
 
     pub fn writer(&self, key: &str, content_type: &str) -> io::Result<Writer> {
         let tmp = self.tmp_path();
-        let file = File::create_new(&tmp)?;
+        let file = private_file(&tmp)?;
         Ok(Writer {
             file,
             tmp: Some(tmp),
@@ -431,6 +457,23 @@ mod tests {
         assert!(store.delete("a/b").unwrap());
         assert!(!store.delete("a/b").unwrap());
         assert!(store.read("a/b").unwrap().is_none());
+    }
+
+    #[test]
+    fn objets_reserves_au_compte_du_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (objects, tmp) = (dir.path().join("objects"), dir.path().join("tmp"));
+        // Dossiers d'une ancienne version, ouverts à tous.
+        for d in [&objects, &tmp] {
+            fs::create_dir(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "k", b"x");
+        let path = store.path("k");
+        assert_eq!([mode(&objects), mode(&tmp), mode(path.parent().unwrap()), mode(&path)], [0o700, 0o700, 0o700, 0o600]);
+        assert_eq!(mode(&dir.path().join("lock")), 0o600);
     }
 
     #[test]

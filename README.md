@@ -114,7 +114,8 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `sompitra health` | 0 si le service répond et peut écrire ; aussi `GET /health` |
 
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
-absent, et `sompitra verify` contrôle la copie.
+absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
+du service (10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
 
 ## Reprendre les fichiers d'un autre stockage
 
