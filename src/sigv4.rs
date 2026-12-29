@@ -106,9 +106,17 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 impl Verifier<'_> {
-    /// Vérifie la signature et rend l'empreinte SHA-256 que le client annonce pour le corps.
+    /// Vérifie la signature et rend l'empreinte SHA-256 que le client annonce pour le corps, ou `None` s'il
+    /// déclare ne pas l'avoir signé (`UNSIGNED-PAYLOAD`) : à refuser pour toute requête dont le corps compte.
     /// `path` et `query` sont ceux de la requête, tels que reçus ; `now` en secondes depuis 1970.
-    pub fn verify(&self, method: &str, path: &str, query: &str, headers: &HeaderMap, now: i64) -> Result<[u8; 32], AuthError> {
+    pub fn verify(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &HeaderMap,
+        now: i64,
+    ) -> Result<Option<[u8; 32]>, AuthError> {
         if !headers.contains_key("authorization") {
             return Err(AuthError::Missing);
         }
@@ -154,7 +162,10 @@ impl Verifier<'_> {
             return Err(AuthError::Malformed);
         }
         let body_hash = header(headers, "x-amz-content-sha256").ok_or(AuthError::BodyHash)?;
-        let body = parse_sha256(body_hash).ok_or(AuthError::BodyHash)?;
+        let body = match body_hash {
+            "UNSIGNED-PAYLOAD" => None,
+            hash => Some(parse_sha256(hash).ok_or(AuthError::BodyHash)?),
+        };
 
         let mut canonical_headers = String::new();
         for name in &names {
@@ -251,7 +262,7 @@ mod tests {
         ]);
         // Le même chemin, écrit avec ou sans encodage, donne la même signature.
         for path in ["/test$file.text", "/test%24file.text"] {
-            assert_eq!(hex(&V.verify("PUT", path, "", &h, NOW).unwrap()), body);
+            assert_eq!(hex(&V.verify("PUT", path, "", &h, NOW).unwrap().unwrap()), body);
         }
     }
 
@@ -300,8 +311,11 @@ mod tests {
         ajout.insert("x-amz-copy-source", "/a/b".parse().unwrap());
         assert_eq!(V.verify("GET", "/test.txt", "", &ajout, NOW), Err(AuthError::Malformed));
         let mut non_signe = get_object(GET_SIGNATURE);
-        non_signe.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+        non_signe.insert("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER".parse().unwrap());
         assert_eq!(V.verify("GET", "/test.txt", "", &non_signe, NOW), Err(AuthError::BodyHash));
+        // Renoncer à signer le corps change la signature : un intermédiaire ne peut pas le faire à la place du client.
+        non_signe.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+        assert_eq!(V.verify("GET", "/test.txt", "", &non_signe, NOW), Err(AuthError::Mismatch));
         for noms in ["host;host;range;x-amz-content-sha256;x-amz-date", "range;host;x-amz-content-sha256;x-amz-date"] {
             let mut h = get_object(GET_SIGNATURE);
             let auth = h["authorization"].to_str().unwrap().replace("host;range;x-amz-content-sha256;x-amz-date", noms);

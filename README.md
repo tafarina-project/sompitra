@@ -84,7 +84,7 @@ s3.delete_object(Bucket="fichiers", Key="factures/2026/0042.txt")
 
 Lui donner l'adresse du service, la région, le seau, les deux clés, et l'**adressage par chemin**
 (`adresse/seau/clé`). Le corps d'un dépôt doit être signé en entier : ni envoi par morceaux signés, ni
-`UNSIGNED-PAYLOAD`.
+`UNSIGNED-PAYLOAD`. Une lecture ou une suppression, qui n'a pas de corps, peut l'annoncer.
 
 | Client | En HTTP | Derrière un proxy HTTPS |
 |---|---|---|
@@ -92,9 +92,18 @@ Lui donner l'adresse du service, la région, le seau, les deux clés, et l'**adr
 | SDK AWS pour JavaScript 3.1199 | Marche avec `forcePathStyle: true`. Donner le contenu en mémoire : un flux est refusé | Mêmes réglages |
 | boto3 1.45 | `put_object`, `get_object`, `head_object` et `delete_object` marchent | Ajouter `payload_signing_enabled` (dans `s3`) et `request_checksum_calculation="when_required"` |
 | SDK AWS pour Go v2, 1.119 | Marche avec `UsePathStyle: true`. Le contenu doit pouvoir être relu depuis le début, comme un `bytes.Reader` ; `manager.Downloader` ne marche pas, prendre `GetObject` | Dépôt refusé |
-| SDK AWS pour Java 2.61 | Ne convient pas : dépôt possible avec `chunkedEncodingEnabled(false)`, lecture et suppression refusées | Non essayé |
+| SDK AWS pour Java 2.61 | Marche avec `forcePathStyle(true)`, `chunkedEncodingEnabled(false)` et `requestChecksumCalculation(WHEN_REQUIRED)` | Ajouter `PAYLOAD_SIGNING_ENABLED`, voir plus bas |
 | AWS CLI 2.44 | `aws s3api put-object`, `get-object` et `head-object` marchent. `aws s3 cp` est refusé | Non essayé |
 | rclone 1.76 | Refusé : passer par `sompitra import` et `sompitra export` | Non essayé |
+
+En HTTPS, le SDK Java ne signe pas le corps de lui-même. Le lui demander à la création du client :
+
+```java
+var parDefaut = S3AuthSchemeProvider.defaultProvider();
+builder.authSchemeProvider((S3AuthSchemeProvider) p -> parDefaut.resolveAuthScheme(p).stream()
+    .map(o -> o.toBuilder().putSignerProperty(AwsV4FamilyHttpSigner.PAYLOAD_SIGNING_ENABLED, true).build())
+    .toList());
+```
 
 Les outils d'envoi des SDK découpent les gros fichiers, ce qui est refusé. Relever leur seuil au-dessus de la
 taille maximale d'un objet : `multipart_threshold` pour `upload_file` de boto3 (8 Mo par défaut), `partSize` pour

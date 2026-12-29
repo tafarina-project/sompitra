@@ -61,6 +61,18 @@ def hostile(dossier):
     s, _ = demander("PUT", "/tafarina/k", b"faux", empreinte=hashlib.sha256(b"autre").hexdigest())
     attendre("corps différent de son empreinte refusé", s == 400, s)
     attendre("ancien objet intact", demander("GET", "/tafarina/k") == (200, b"preuve"))
+    sans = {"empreinte": "UNSIGNED-PAYLOAD"}
+    demander("PUT", "/tafarina/sans", b"vrai")
+    s, _ = demander("PUT", "/tafarina/sans", b"faux", **sans)
+    attendre("dépôt sans empreinte refusé", s == 501, s)
+    lu = demander("GET", "/tafarina/sans", **sans)
+    attendre("lecture sans empreinte, et le dépôt refusé n'a rien changé", lu == (200, b"vrai"), lu)
+    faux = signer("GET", "/tafarina/sans", **sans)
+    faux["Authorization"] = faux["Authorization"][:-1] + ("0" if faux["Authorization"][-1] != "0" else "1")
+    s, _ = demander("GET", "/tafarina/sans", entetes=faux, **sans)
+    attendre("lecture sans empreinte et mal signée refusée", s == 403, s)
+    statuts = [demander(m, "/tafarina/sans", **sans)[0] for m in ("HEAD", "DELETE", "HEAD")]
+    attendre("en-têtes et suppression sans empreinte", statuts == [200, 204, 404], statuts)
     for nom, valeur in (("If-None-Match", "*"), ("x-amz-copy-source", "/a/b"), ("x-amz-meta-a", "b")):
         s, _ = demander("PUT", "/tafarina/k", b"x", {nom: valeur})
         attendre(f"en-tête {nom} refusé", s in (400, 501), s)
