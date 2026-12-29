@@ -12,6 +12,8 @@ busybox mount -t "$systeme" /dev/vda /data || echo "MONTAGE REFUSE"
 export SOMPITRA_DATA=/data SOMPITRA_ACCESS_KEY=essai SOMPITRA_MAX_OBJECT_MB=5
 export SOMPITRA_SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 if [ -d /data/objects ]; then /sompitra verify; echo "VERIFY $?"; fi
+# Le service vu de l'intérieur, sans passer par le réseau de la machine.
+(until /sompitra health 2> /dev/null; do busybox sleep 0.2; done; echo "SERVICE PRET") &
 # Une machine qui vit encore après 60 secondes ne répond pas : dire pourquoi.
 (
     busybox sleep 60
