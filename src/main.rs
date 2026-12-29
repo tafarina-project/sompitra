@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sompitra::config::{Config, DEFAULT_LISTEN};
+use sompitra::journal;
 use sompitra::server::{App, serve};
 use sompitra::store::{Reader, Store, export_path};
 
@@ -64,7 +65,8 @@ fn run() -> Result<(), String> {
             tokio::select! { _ = term.recv() => (), _ = int.recv() => () }
         })
         .await;
-        let _ = writeln!(std::io::stdout(), "Sompitra arrêté");
+        journal::line("Sompitra arrêté".into());
+        journal::flush();
         Ok(())
     })
 }

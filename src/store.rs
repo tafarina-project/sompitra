@@ -7,6 +7,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +23,10 @@ const MAGIC: &[u8; 8] = b"SOMPITR1";
 const TAIL: u64 = 32 + 4 + 8;
 const MAX_CARD: u64 = 16 * 1024;
 const BLOCK: usize = 256 * 1024;
+/// Un fichier jusqu'à cette taille est lu d'un coup.
+const SMALL: u64 = 64 * 1024;
+/// Fin de fichier lue d'abord : elle contient presque toujours toute la fiche.
+const END: u64 = 4 * 1024;
 /// Longueur maximale d'une clé, celle de S3.
 pub const MAX_KEY: usize = 1024;
 
@@ -285,18 +290,24 @@ pub struct Reader {
     file: File,
     pub card: Card,
     left: u64,
+    /// Contenu d'un petit objet, déjà en mémoire : ce qui est contrôlé est ce qui est rendu.
+    small: Option<Vec<u8>>,
 }
 
 impl Reader {
-    fn new(mut file: File) -> Result<Self, StoreError> {
+    fn new(file: File) -> Result<Self, StoreError> {
         let damaged = |why: &str| StoreError::Damaged(why.to_owned());
         let total = file.metadata()?.len();
         if total < TAIL {
             return Err(damaged("fichier trop court"));
         }
-        let mut tail = [0u8; TAIL as usize];
-        file.seek(SeekFrom::Start(total - TAIL))?;
-        file.read_exact(&mut tail)?;
+        let last = |size: u64| -> io::Result<Vec<u8>> {
+            let mut bytes = vec![0u8; size as usize];
+            file.read_exact_at(&mut bytes, total - size)?;
+            Ok(bytes)
+        };
+        let mut end = last(if total <= SMALL { total } else { END })?;
+        let tail: [u8; TAIL as usize] = end[end.len() - TAIL as usize..].try_into().expect("longueur de la fin");
         if &tail[36..] != MAGIC {
             return Err(damaged("fin de fichier absente"));
         }
@@ -304,22 +315,35 @@ impl Reader {
         if len > MAX_CARD || len + TAIL > total {
             return Err(damaged("description illisible"));
         }
-        let mut json = vec![0u8; len as usize];
-        file.seek(SeekFrom::Start(total - TAIL - len))?;
-        file.read_exact(&mut json)?;
-        if Sha256::digest(&json).as_slice() != &tail[..32] {
+        if len + TAIL > end.len() as u64 {
+            end = last(len + TAIL)?;
+        }
+        let json = &end[end.len() - (TAIL + len) as usize..end.len() - TAIL as usize];
+        if Sha256::digest(json).as_slice() != &tail[..32] {
             return Err(damaged("description altérée"));
         }
-        let card: Card = serde_json::from_slice(&json).map_err(|_| damaged("description illisible"))?;
+        let card: Card = serde_json::from_slice(json).map_err(|_| damaged("description illisible"))?;
         if card.size != total - TAIL - len {
             return Err(damaged("taille différente de la description"));
         }
-        file.seek(SeekFrom::Start(0))?;
-        Ok(Self { file, left: card.size, card })
+        let small = (total <= SMALL).then(|| {
+            end.truncate(card.size as usize);
+            end
+        });
+        Ok(Self { file, left: card.size, card, small })
+    }
+
+    /// Tout le contenu, s'il est déjà en mémoire.
+    pub fn take_small(&mut self) -> Option<Vec<u8>> {
+        self.left = if self.small.is_some() { 0 } else { self.left };
+        self.small.take()
     }
 
     /// Le bloc suivant, vide à la fin.
     pub fn next_block(&mut self) -> io::Result<Vec<u8>> {
+        if let Some(content) = self.take_small() {
+            return Ok(content);
+        }
         let size = self.left.min(BLOCK as u64);
         let mut block = Vec::with_capacity(size as usize);
         if (&self.file).take(size).read_to_end(&mut block)? as u64 != size {
@@ -331,7 +355,15 @@ impl Reader {
 
     /// Relit tout le contenu, compare son empreinte, puis revient au début.
     pub fn check(&mut self) -> Result<(), StoreError> {
+        let intact = |sha: Sha256| match hex(&sha.finalize()) == self.card.sha256 {
+            true => Ok(()),
+            false => Err(StoreError::Damaged("contenu altéré".into())),
+        };
         let mut sha = Sha256::new();
+        if let Some(content) = &self.small {
+            sha.update(content);
+            return intact(sha);
+        }
         let mut block = vec![0u8; self.left.min(BLOCK as u64) as usize];
         while self.left > 0 {
             let size = self.left.min(BLOCK as u64) as usize;
@@ -339,9 +371,7 @@ impl Reader {
             sha.update(&block[..size]);
             self.left -= size as u64;
         }
-        if hex(&sha.finalize()) != self.card.sha256 {
-            return Err(StoreError::Damaged("contenu altéré".into()));
-        }
+        intact(sha)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.left = self.card.size;
         Ok(())
@@ -391,7 +421,7 @@ mod tests {
     fn rend_ce_qui_est_depose() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        for size in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK + 7] {
+        for size in [0, 1, SMALL as usize - 300, SMALL as usize, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK + 7] {
             let body: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
             let card = put(&store, "a/b", &body);
             assert_eq!(card.size, size as u64);
@@ -401,6 +431,19 @@ mod tests {
         assert!(store.delete("a/b").unwrap());
         assert!(!store.delete("a/b").unwrap());
         assert!(store.read("a/b").unwrap().is_none());
+    }
+
+    #[test]
+    fn une_longue_fiche_se_relit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // Chaque octet de la clé prend six octets dans la fiche, qui dépasse alors la première lecture.
+        let key = "\u{1}".repeat(MAX_KEY);
+        for size in [10, 2 * BLOCK] {
+            let body = vec![7u8; size];
+            put(&store, &key, &body);
+            assert_eq!(get(&store, &key), body);
+        }
     }
 
     #[test]

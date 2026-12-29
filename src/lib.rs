@@ -1,6 +1,7 @@
 //! Sompitra : petit moteur de stockage objet compatible S3. Un seau, une clé, des fichiers rendus intacts.
 
 pub mod config;
+pub mod journal;
 pub mod server;
 pub mod sigv4;
 pub mod store;

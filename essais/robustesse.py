@@ -130,6 +130,40 @@ def journal_ferme(dossier):
     attendre("journal fermé : arrêt propre", p.wait(10) == 0)
 
 
+def journal_bloque(dossier):
+    """Un journal que personne ne lit ne doit retenir ni les requêtes, ni l'arrêt."""
+    lu, ecrit = os.pipe()
+    p, _ = lancer(dossier, sortie=ecrit)
+    for _ in range(3000):
+        brut(b"GET /tafarina/k HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    attendre("journal bloqué : dépôt", demander("PUT", "/tafarina/b", b"b")[0] == 200)
+    p.send_signal(signal.SIGTERM)
+    attendre("journal bloqué : arrêt propre", p.wait(12) == 0)
+    os.close(lu)
+    os.close(ecrit)
+
+
+def client_qui_ne_lit_pas(dossier):
+    """Sans clé, en ne lisant jamais les réponses : la connexion doit être coupée, non gardée sans fin."""
+    p, _ = lancer(dossier)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+    s.connect(("127.0.0.1", PORT))
+    s.setblocking(False)
+    coupee, fin = False, time.monotonic() + 45
+    while not coupee and time.monotonic() < fin:
+        try:
+            s.send(b"GET /tafarina/k HTTP/1.1\r\nHost: x\r\n\r\n" * 400)
+        except BlockingIOError:
+            time.sleep(0.2)
+        except OSError:
+            coupee = True
+    s.close()
+    attendre("client qui ne lit pas : coupé", coupee)
+    p.send_signal(signal.SIGTERM)
+    p.wait(12)
+
+
 def coupures(dossier, tours=25):
     """Tue le service en pleine écriture : tout dépôt confirmé doit être relu, aucun objet ne doit être abîmé."""
     confirmes, verrou, alea = {}, threading.Lock(), random.Random(1)
@@ -179,7 +213,8 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-with tempfile.TemporaryDirectory() as d:
-    journal_ferme(d)
+for essai in (journal_ferme, journal_bloque, client_qui_ne_lit_pas):
+    with tempfile.TemporaryDirectory() as d:
+        essai(d)
 with tempfile.TemporaryDirectory() as d:
     coupures(d)

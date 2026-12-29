@@ -1,7 +1,7 @@
 //! Le service HTTP : cinq opérations S3 (seau et objets, adressage par chemin) et le contrôle de santé.
 
 use std::convert::Infallible;
-use std::io::Write;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,11 +15,13 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{Sleep, sleep, timeout};
 
 use crate::config::Config;
+use crate::journal;
 use crate::sigv4::{AuthError, Verifier, percent_decode};
 use crate::store::{Card, MAX_KEY, Store, StoreError};
 
@@ -30,6 +32,8 @@ const MAX_TRANSFERS: usize = 64;
 const IDLE: Duration = Duration::from_secs(30);
 /// Durée de validité d'un contrôle de santé : il écrit sur le disque, et n'importe qui peut le demander.
 const HEALTH_TTL: Duration = Duration::from_secs(1);
+/// Longueur du chemin gardée au journal.
+const MAX_LOGGED_PATH: usize = 512;
 /// Délai laissé aux transferts en cours à l'arrêt du service.
 const DRAIN: Duration = Duration::from_secs(8);
 
@@ -79,6 +83,54 @@ impl Body for FileBody {
     }
 }
 
+/// Une connexion dont l'écriture n'avance plus est coupée. Sans cela, un client qui ne lit pas ses réponses
+/// garderait sa place sans fin, même sans clé.
+struct Timed {
+    stream: TcpStream,
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl Timed {
+    fn watch<T>(&mut self, cx: &mut Context<'_>, done: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if done.is_ready() {
+            self.stalled = None;
+            return done;
+        }
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(sleep(IDLE)));
+        stalled.as_mut().poll(cx).map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for Timed {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Timed {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let done = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.watch(cx, done)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let done = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.watch(cx, done)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// Une erreur S3 : statut, code lu par les SDK, message.
 struct Failure(StatusCode, &'static str, &'static str);
 
@@ -123,7 +175,7 @@ impl From<StoreError> for Failure {
                 "Le contenu reçu diffère de l'empreinte annoncée.",
             );
         }
-        log_error(format_args!("{e}"));
+        journal::error(format!("{e}"));
         Self::INTERNAL
     }
 }
@@ -156,9 +208,11 @@ impl App {
             r
         });
         // `path` est encodé par le client : il ne peut pas porter de retour à la ligne.
-        // `println!` ferait échouer la requête si le journal ne peut plus s'écrire, disque plein par exemple.
-        let _ =
-            writeln!(std::io::stdout(), "{id} {method} {path} {} {} ms", reply.status().as_u16(), started.elapsed().as_millis());
+        // Coupé : n'importe qui peut demander un chemin de 64 Ko, et remplir ainsi le journal.
+        let shown = &path[..path.floor_char_boundary(MAX_LOGGED_PATH)];
+        let cut = if shown.len() < path.len() { "…" } else { "" };
+        let (status, ms) = (reply.status().as_u16(), started.elapsed().as_millis());
+        journal::line(format!("{id} {method} {shown}{cut} {status} {ms} ms"));
         if let Ok(id) = HeaderValue::from_str(&id) {
             reply.headers_mut().insert("x-amz-request-id", id);
         }
@@ -174,7 +228,7 @@ impl App {
                 let ok = match tokio::task::spawn_blocking(move || app.store.writable()).await {
                     Ok(Ok(())) => true,
                     Ok(Err(e)) => {
-                        log_error(format_args!("dossier des objets non accessible en écriture : {e}"));
+                        journal::error(format!("dossier des objets non accessible en écriture : {e}"));
                         false
                     }
                     Err(_) => false,
@@ -303,7 +357,7 @@ impl App {
         let card = match writing.await {
             Ok(result) => result?,
             Err(e) => {
-                log_error(format_args!("écriture interrompue : {e}"));
+                journal::error(format!("écriture interrompue : {e}"));
                 return Err(Failure::INTERNAL);
             }
         };
@@ -316,7 +370,7 @@ impl App {
     async fn get(self: &Arc<Self>, key: String, with_body: bool) -> Result<Reply, Failure> {
         let permit = self.permit().await?;
         let app = self.clone();
-        let (found, card) = oneshot::channel::<Result<Option<Card>, StoreError>>();
+        let (found, card) = oneshot::channel::<Result<Option<(Card, Option<Vec<u8>>)>, StoreError>>();
         let (tx, blocks) = mpsc::channel(2);
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
@@ -331,7 +385,9 @@ impl App {
                 Ok(None) => return drop(found.send(Ok(None))),
                 Err(e) => return drop(found.send(Err(e))),
             };
-            if found.send(Ok(Some(reader.card.clone()))).is_err() || !with_body {
+            let small = if with_body { reader.take_small() } else { None };
+            let whole = small.is_some();
+            if found.send(Ok(Some((reader.card.clone(), small)))).is_err() || whole || !with_body {
                 return;
             }
             loop {
@@ -345,11 +401,11 @@ impl App {
                 }
             }
         });
-        let card = card.await.map_err(|_| Failure::INTERNAL)??.ok_or(Failure::NO_KEY)?;
-        let mut reply = Response::new(if with_body {
-            Either::Right(FileBody { blocks, left: card.size })
-        } else {
-            Either::Left(Full::default())
+        let (card, small) = card.await.map_err(|_| Failure::INTERNAL)??.ok_or(Failure::NO_KEY)?;
+        let mut reply = Response::new(match small {
+            Some(content) => Either::Left(Full::from(content)),
+            None if with_body => Either::Right(FileBody { blocks, left: card.size }),
+            None => Either::Left(Full::default()),
         });
         let h = reply.headers_mut();
         h.insert(header::ETAG, etag(&card)?);
@@ -392,11 +448,6 @@ fn asks_unsupported(headers: &HeaderMap) -> bool {
     })
 }
 
-/// Comme `eprintln!`, sans interrompre le service si le journal ne peut plus s'écrire.
-fn log_error(what: std::fmt::Arguments) {
-    let _ = writeln!(std::io::stderr(), "erreur : {what}");
-}
-
 fn empty(status: StatusCode) -> Reply {
     let mut r = Response::new(Either::Left(Full::default()));
     *r.status_mut() = status;
@@ -422,7 +473,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Outpu
                 Ok((stream, _)) => stream,
                 Err(e) => {
                     // Plus de descripteur libre, par exemple : attendre plutôt que tourner à vide.
-                    log_error(format_args!("connexion refusée : {e}"));
+                    journal::error(format!("connexion refusée : {e}"));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -438,7 +489,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Outpu
                 .timer(TokioTimer::new())
                 .header_read_timeout(IDLE)
                 .max_buf_size(64 * 1024)
-                .serve_connection(TokioIo::new(stream), service);
+                .serve_connection(TokioIo::new(Timed { stream, stalled: None }), service);
             let mut connection = std::pin::pin!(connection);
             // Une connexion coupée par le client n'est pas une erreur du service.
             tokio::select! {
