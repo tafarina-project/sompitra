@@ -52,7 +52,8 @@ Il n'en dépend pas.
 Liste des objets, dépôt en plusieurs parties, liens signés, lecture partielle, métadonnées, versions,
 plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre reçoit une erreur `NotImplemented` ;
 seul l'en-tête `Range` est ignoré, l'objet est rendu en entier. Le service parle HTTP : le garder sur un
-réseau interne, ou derrière un proxy qui porte le HTTPS.
+réseau interne, ou derrière un proxy qui porte le HTTPS. Le HTTPS change la signature de certains
+clients : voir le [tableau des clients](#brancher-une-application).
 
 ## Essayer
 
@@ -85,12 +86,19 @@ Lui donner l'adresse du service, la région, le seau, les deux clés, et l'**adr
 (`adresse/seau/clé`). Le corps d'un dépôt doit être signé en entier : ni envoi par morceaux signés, ni
 `UNSIGNED-PAYLOAD`.
 
-| Client | Résultat |
-|---|---|
-| SDK AWS pour .NET | Éprouvé à chaque changement, avec `ForcePathStyle = true` et `UseChunkEncoding = false` |
-| boto3 1.45 | `put_object`, `get_object`, `head_object` et `delete_object` marchent. `upload_file` et `upload_fileobj` passent en plusieurs parties à partir de 8 Mo, ce qui est refusé : relever `multipart_threshold` |
-| AWS CLI 2.44 | `aws s3api put-object`, `get-object` et `head-object` marchent. `aws s3 cp` est refusé |
-| rclone 1.76 | Refusé : passer par `sompitra import` et `sompitra export` |
+| Client | En HTTP | Derrière un proxy HTTPS |
+|---|---|---|
+| SDK AWS pour .NET | Éprouvé à chaque changement, avec `ForcePathStyle = true` et `UseChunkEncoding = false` | Mêmes réglages |
+| SDK AWS pour JavaScript 3.1199 | Marche avec `forcePathStyle: true`. Donner le contenu en mémoire : un flux est refusé | Mêmes réglages |
+| boto3 1.45 | `put_object`, `get_object`, `head_object` et `delete_object` marchent | Ajouter `payload_signing_enabled` (dans `s3`) et `request_checksum_calculation="when_required"` |
+| SDK AWS pour Go v2, 1.119 | Marche avec `UsePathStyle: true`. Le contenu doit pouvoir être relu depuis le début, comme un `bytes.Reader` ; `manager.Downloader` ne marche pas, prendre `GetObject` | Dépôt refusé |
+| SDK AWS pour Java 2.61 | Ne convient pas : dépôt possible avec `chunkedEncodingEnabled(false)`, lecture et suppression refusées | Non essayé |
+| AWS CLI 2.44 | `aws s3api put-object`, `get-object` et `head-object` marchent. `aws s3 cp` est refusé | Non essayé |
+| rclone 1.76 | Refusé : passer par `sompitra import` et `sompitra export` | Non essayé |
+
+Les outils d'envoi des SDK découpent les gros fichiers, ce qui est refusé. Relever leur seuil au-dessus de la
+taille maximale d'un objet : `multipart_threshold` pour `upload_file` de boto3 (8 Mo par défaut), `partSize` pour
+`Upload` en JavaScript et `PartSize` pour `manager.Uploader` en Go (5 Mo).
 
 Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreur `NotImplemented`.
 
