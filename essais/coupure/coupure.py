@@ -51,25 +51,49 @@ def amorce():
     subprocess.run("find . | cpio -o -H newc --quiet > ../amorce", shell=True, cwd=racine, check=True)
 
 
-def allumer(disque):
+def lancer(disque):
     disque.servir()
+    CONSOLE.unlink(missing_ok=True)
     acceleration = ["-accel", "kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else ["-accel", "tcg", "-cpu", "max"]
-    machine = subprocess.Popen([
+    return subprocess.Popen([
         "qemu-system-x86_64", *acceleration, "-m", "512", "-smp", "2", "-display", "none", "-no-reboot", "-nodefaults",
         "-kernel", "/boot/vmlinuz-virt", "-initrd", TRAVAIL / "amorce", "-append", "console=ttyS0 quiet panic=-1",
         "-serial", f"file:{CONSOLE}",
         "-drive", f"file=nbd+unix:///?socket={TRAVAIL}/disque,format=raw,if=virtio,cache=writeback",
         "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{PORT}-10.0.2.15:3900",
     ])
-    fin = time.monotonic() + 90
-    while time.monotonic() < fin and machine.poll() is None:
-        try:
-            if demander("GET", "/tafarina/absent")[0] == 404:
-                return machine
-        except (OSError, http.client.HTTPException):
+
+
+def console():
+    return CONSOLE.read_text(errors="replace") if CONSOLE.exists() else ""
+
+
+def allumer(disque):
+    """Démarre la machine. Le service doit répondre à l'intérieur ; le réseau de QEMU, lui, a droit à un autre essai."""
+    for _ in range(3):
+        machine = lancer(disque)
+        fin = time.monotonic() + 90
+        while "SERVICE PRET" not in console():
+            if time.monotonic() > fin or machine.poll() is not None:
+                etat = machine.poll()
+                machine.kill()
+                raise SystemExit(f"ÉCHEC : le service ne démarre pas dans la machine (QEMU : {etat})\n{console()[-4000:]}")
             time.sleep(0.05)
-    machine.kill()
-    raise SystemExit(f"ÉCHEC : la machine ne démarre pas\n{CONSOLE.read_text(errors='replace')[-3000:]}")
+        fin, dernier = time.monotonic() + 15, None
+        while time.monotonic() < fin:
+            try:
+                dernier = demander("GET", "/tafarina/absent")[0]
+                if dernier == 404:
+                    return machine
+                raise SystemExit(f"ÉCHEC : le service démarré répond {dernier}")
+            except (OSError, http.client.HTTPException) as e:
+                dernier = repr(e)
+                time.sleep(0.05)
+        print(f"      réseau de QEMU muet alors que le service répond dans la machine ({dernier}) : machine relancée", flush=True)
+        machine.kill()
+        machine.wait()
+        disque.fil.join()
+    raise SystemExit("ÉCHEC : trois machines de suite sans réseau")
 
 
 def ecrire(graine, fil, etats, fini):
@@ -118,9 +142,8 @@ for tour in range(1, COUPURES + 1):
     a, p = disque.couper(alea, garde=0 if tour == 1 else alea.choice([0, 0.5, 0.9]))
     attente, perdus = attente + a, perdus + p
     machine = allumer(disque)
-    console = CONSOLE.read_text(errors="replace")
-    if "VERIFY 0" not in console:
-        raise SystemExit(f"ÉCHEC coupure {tour} : des objets sont abîmés\n{console[-600:]}")
+    if "VERIFY 0" not in console():
+        raise SystemExit(f"ÉCHEC coupure {tour} : des objets sont abîmés\n{console()[-600:]}")
     for etat in etats:
         confirmes += etat.pop("confirmes", 0)
         if statut := etat.pop("refus", None):
