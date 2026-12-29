@@ -6,7 +6,8 @@ Petit moteur de stockage objet compatible S3, écrit en Rust, pour les pièces j
 [Tafarina](https://github.com/tafarina-project/tafarina). Il garde des fichiers et les rend intacts ;
 il ne fait rien d'autre.
 
-> **En construction** : aucune version n'est publiée. Ne pas y confier de données réelles.
+> **Jeune** : première version, la 0.1.0. Les essais couvrent les arrêts brutaux du service, pas une vraie
+> coupure de courant. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
 
 ## Ce qu'il fait
 
@@ -27,9 +28,9 @@ réseau interne, ou derrière un proxy qui porte le HTTPS.
 ## Essayer
 
 ```bash
-docker build -t sompitra .
 docker run -d --name sompitra --read-only --cap-drop ALL -v objets:/data \
-  -e SOMPITRA_ACCESS_KEY=tafarina -e SOMPITRA_SECRET_KEY="$(openssl rand -hex 32)" sompitra
+  -e SOMPITRA_ACCESS_KEY=tafarina -e SOMPITRA_SECRET_KEY="$(openssl rand -hex 32)" \
+  ghcr.io/tafarina-project/sompitra:v0.1.0
 ```
 
 Dans Tafarina, Administration › Messagerie et stockage : adresse `http://sompitra:3900`, région
@@ -62,12 +63,18 @@ Copier le seau dans un dossier, par exemple avec `rclone copy`, puis le ranger a
 service. Le dossier doit être lisible par l'utilisateur 10001.
 
 ```bash
-docker run --rm -v objets:/data -v "$PWD/reprise":/reprise:ro sompitra import /reprise
+docker run --rm -v objets:/data -v "$PWD/reprise":/reprise:ro \
+  ghcr.io/tafarina-project/sompitra:v0.1.0 import /reprise
 ```
 
-## Construire et éprouver
+## Vérifier, construire et éprouver
 
 ```bash
+gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.0 --repo tafarina-project/sompitra
+```
+
+```bash
+docker build -t sompitra .
 cargo test
 cargo build --release
 python3 essais/robustesse.py target/release/sompitra
