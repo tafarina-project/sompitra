@@ -21,7 +21,7 @@ fichiers et les rend intacts ; il ne fait rien d'autre. Il est écrit en Rust.
 
 > En malgache, *sompitra* est le silo où l'on garde la récolte.
 
-> **Jeune** : première version, la 0.1.0. Les essais couvrent les arrêts brutaux du service, pas une vraie
+> **Jeune** : première version en décembre 2026. Les essais couvrent les arrêts brutaux du service, pas une vraie
 > coupure de courant. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
 
 ## Pour quel usage
@@ -59,7 +59,7 @@ réseau interne, ou derrière un proxy qui porte le HTTPS.
 export CLE_SECRETE="$(openssl rand -hex 32)"    # à garder : l'application en a besoin
 docker run -d --name sompitra --read-only --cap-drop ALL -v objets:/data -p 127.0.0.1:3900:3900 \
   -e SOMPITRA_BUCKET=fichiers -e SOMPITRA_ACCESS_KEY=mon-application -e SOMPITRA_SECRET_KEY="$CLE_SECRETE" \
-  ghcr.io/tafarina-project/sompitra:v0.1.0
+  ghcr.io/tafarina-project/sompitra:v0.1.1
 ```
 
 Puis, en Python avec boto3 :
@@ -123,13 +123,13 @@ service. Le dossier doit être lisible par l'utilisateur 10001.
 
 ```bash
 docker run --rm -v objets:/data -v "$PWD/reprise":/reprise:ro \
-  ghcr.io/tafarina-project/sompitra:v0.1.0 import /reprise
+  ghcr.io/tafarina-project/sompitra:v0.1.1 import /reprise
 ```
 
 ## Vérifier, construire et éprouver
 
 ```bash
-gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.0 --repo tafarina-project/sompitra
+gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.1 --repo tafarina-project/sompitra
 ```
 
 ```bash
