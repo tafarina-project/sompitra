@@ -143,6 +143,8 @@ dotnet run --project essais/sdk-dotnet -- http://127.0.0.1:3900 <clé d'accès> 
 
 Les choix et leurs raisons : [ADR-0001](docs/decisions/adr-0001-un-moteur-s3-reduit-au-besoin.md).
 
+Signaler une faille : [SECURITY.md](SECURITY.md), jamais dans une issue publique.
+
 ## Licence
 
 [Apache 2.0](LICENSE).
