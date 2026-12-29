@@ -35,6 +35,8 @@ jobs:
       - name: Construction
         run: |
           docker build -t "$IMAGE:$TAG" \
+            --label org.opencontainers.image.title=Sompitra \
+            --label org.opencontainers.image.description="Petit moteur de stockage objet compatible S3 : déposer, lire, supprimer des fichiers." \
             --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.version="$TAG" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \

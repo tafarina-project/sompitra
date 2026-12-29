@@ -1,6 +1,6 @@
 [package]
 name = "sompitra"
-description = "Petit moteur de stockage objet compatible S3, pour les pièces jointes de Tafarina"
+description = "Petit moteur de stockage objet compatible S3, pour les applications qui déposent, lisent et suppriment des fichiers"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
