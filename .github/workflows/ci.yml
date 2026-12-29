@@ -1,0 +1,55 @@
+# Sur chaque pull request et sur main : les tests, puis l'image, éprouvée par le SDK dont se sert
+# Tafarina, par des requêtes hostiles et par des arrêts brutaux. Rien n'est publié.
+# Actions GitHub seulement, épinglées par SHA.
+name: Sompitra
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust, à la version de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Mise en forme
+        run: cargo fmt --check
+      - name: Analyse statique
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+
+  image:
+    name: Image éprouvée
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image
+        run: docker build -t sompitra:essai .
+      - name: Requêtes hostiles et arrêts brutaux
+        run: |
+          docker create --name copie sompitra:essai
+          docker cp copie:/sompitra "$RUNNER_TEMP/sompitra"
+          python3 essais/robustesse.py "$RUNNER_TEMP/sompitra"
+      - name: Contrat avec Tafarina
+        run: |
+          secret=$(openssl rand -hex 32)
+          docker run -d --name sompitra --read-only --cap-drop ALL -p 127.0.0.1:3900:3900 -v objets:/data \
+            -e SOMPITRA_ACCESS_KEY=tafarina -e SOMPITRA_SECRET_KEY="$secret" sompitra:essai
+          for _ in $(seq 50); do docker exec sompitra /sompitra health 2>/dev/null && break; sleep 0.2; done
+          dotnet run --project essais/sdk-tafarina -c Release -- http://127.0.0.1:3900 tafarina "$secret"
+          docker exec sompitra /sompitra verify
+      - name: Journal du service
+        if: failure()
+        run: docker logs sompitra | tail -50

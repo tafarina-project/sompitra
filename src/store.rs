@@ -1,0 +1,441 @@
+//! Les objets sur le disque : un fichier par objet, écrit à part, synchronisé puis renommé.
+//!
+//! Un fichier contient l'objet tel quel, suivi d'une fiche : la description en JSON, son empreinte
+//! SHA-256, sa longueur (4 octets) et une marque de 8 octets. L'objet et sa description ne peuvent donc
+//! pas être séparés, et un fichier tronqué se reconnaît. Le nom du fichier est l'empreinte de la clé :
+//! aucune clé ne peut sortir du dossier.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use md5::Md5;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::hex;
+
+const MAGIC: &[u8; 8] = b"SOMPITR1";
+/// Empreinte de la description, sa longueur, la marque.
+const TAIL: u64 = 32 + 4 + 8;
+const MAX_CARD: u64 = 16 * 1024;
+const BLOCK: usize = 64 * 1024;
+
+/// Description d'un objet, écrite avec lui.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub key: String,
+    pub size: u64,
+    pub sha256: String,
+    pub md5: String,
+    pub content_type: String,
+    /// Secondes depuis 1970.
+    pub modified: u64,
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// Le corps reçu n'a pas l'empreinte annoncée.
+    Digest,
+    /// Le fichier de l'objet est abîmé.
+    Damaged(String),
+    Io(io::Error),
+}
+
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Digest => write!(f, "contenu différent de l'empreinte annoncée"),
+            Self::Damaged(why) => write!(f, "objet abîmé : {why}"),
+            Self::Io(e) => write!(f, "disque : {e}"),
+        }
+    }
+}
+
+pub struct Store {
+    objects: PathBuf,
+    tmp: PathBuf,
+    next: AtomicU64,
+    /// Garde le verrou du dossier tant que le service tourne.
+    _lock: Option<File>,
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+impl Store {
+    /// Ouvre le dossier pour y écrire : un seul service à la fois. Efface les dépôts interrompus.
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let store = Self { objects: root.join("objects"), tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None };
+        fs::create_dir_all(&store.tmp)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("lock"))?;
+        lock.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => io::Error::other("un autre Sompitra se sert déjà de ce dossier"),
+            fs::TryLockError::Error(e) => e,
+        })?;
+        for i in 0..=255u8 {
+            fs::create_dir_all(store.objects.join(hex(&[i])))?;
+        }
+        sync_dir(&store.objects)?;
+        sync_dir(root)?;
+        for entry in fs::read_dir(&store.tmp)? {
+            fs::remove_file(entry?.path())?;
+        }
+        Ok(Self { _lock: Some(lock), ..store })
+    }
+
+    /// Ouvre le dossier en lecture, sans verrou : pour contrôler ou exporter pendant que le service tourne.
+    pub fn open_read_only(root: &Path) -> io::Result<Self> {
+        let objects = root.join("objects");
+        fs::read_dir(&objects)?;
+        Ok(Self { objects, tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None })
+    }
+
+    fn path(&self, key: &str) -> PathBuf {
+        let name = hex(&Sha256::digest(key.as_bytes()));
+        self.objects.join(&name[..2]).join(&name[2..])
+    }
+
+    /// Le dossier accepte-t-il une écriture ? Pour le contrôle de santé.
+    pub fn writable(&self) -> io::Result<()> {
+        let probe = self.tmp_path();
+        File::create_new(&probe)?.write_all(b"ok")?;
+        fs::remove_file(probe)
+    }
+
+    fn tmp_path(&self) -> PathBuf {
+        self.tmp.join(self.next.fetch_add(1, Ordering::Relaxed).to_string())
+    }
+
+    pub fn writer(&self, key: &str, content_type: &str) -> io::Result<Writer> {
+        let tmp = self.tmp_path();
+        let file = File::create_new(&tmp)?;
+        Ok(Writer {
+            file,
+            tmp: Some(tmp),
+            target: self.path(key),
+            key: key.to_owned(),
+            content_type: content_type.to_owned(),
+            size: 0,
+            sha: Sha256::new(),
+            md5: Md5::new(),
+        })
+    }
+
+    pub fn read(&self, key: &str) -> Result<Option<Reader>, StoreError> {
+        let file = match File::open(self.path(key)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let reader = Reader::new(file)?;
+        if reader.card.key != key {
+            return Err(StoreError::Damaged("la description est celle d'un autre objet".into()));
+        }
+        Ok(Some(reader))
+    }
+
+    /// Supprime l'objet. Faux s'il n'existait pas.
+    pub fn delete(&self, key: &str) -> io::Result<bool> {
+        let path = self.path(key);
+        match fs::remove_file(&path) {
+            Ok(()) => sync_dir(path.parent().expect("chemin d'objet")).map(|()| true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Passe sur chaque objet, contenu contrôlé. Un objet supprimé entre-temps est ignoré.
+    pub fn each(&self, mut f: impl FnMut(&Path, Result<Reader, StoreError>)) -> io::Result<()> {
+        for shard in fs::read_dir(&self.objects)? {
+            for entry in fs::read_dir(shard?.path())? {
+                let path = entry?.path();
+                let file = match File::open(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    other => other,
+                };
+                let checked = file.map_err(StoreError::from).and_then(Reader::new).and_then(|mut r| {
+                    r.check()?;
+                    if self.path(&r.card.key) != path {
+                        return Err(StoreError::Damaged("le fichier n'est pas à la place de sa clé".into()));
+                    }
+                    Ok(r)
+                });
+                f(&path, checked);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Un dépôt en cours. Abandonné sans `commit`, il ne laisse rien.
+pub struct Writer {
+    file: File,
+    tmp: Option<PathBuf>,
+    target: PathBuf,
+    key: String,
+    content_type: String,
+    size: u64,
+    sha: Sha256,
+    md5: Md5,
+}
+
+impl Writer {
+    pub fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
+        self.file.write_all(chunk)?;
+        self.sha.update(chunk);
+        self.md5.update(chunk);
+        self.size += chunk.len() as u64;
+        Ok(())
+    }
+
+    /// Range l'objet si son contenu a l'empreinte attendue. Au retour, il est sur le disque : une coupure
+    /// de courant ne le perd pas, et l'ancien objet de même clé reste entier jusqu'au renommage.
+    pub fn commit(mut self, expected: &[u8; 32]) -> Result<Card, StoreError> {
+        let sha = std::mem::take(&mut self.sha).finalize();
+        if sha.as_slice() != expected {
+            return Err(StoreError::Digest);
+        }
+        let card = Card {
+            key: std::mem::take(&mut self.key),
+            size: self.size,
+            sha256: hex(&sha),
+            md5: hex(&std::mem::take(&mut self.md5).finalize()),
+            content_type: std::mem::take(&mut self.content_type),
+            modified: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        };
+        let json = serde_json::to_vec(&card).map_err(io::Error::from)?;
+        let mut tail = Sha256::digest(&json).to_vec();
+        tail.extend((json.len() as u32).to_be_bytes());
+        tail.extend(MAGIC);
+        self.file.write_all(&json)?;
+        self.file.write_all(&tail)?;
+        self.file.sync_all()?;
+        let tmp = self.tmp.take().expect("dépôt rangé une seule fois");
+        if let Err(e) = fs::rename(&tmp, &self.target) {
+            self.tmp = Some(tmp);
+            return Err(e.into());
+        }
+        sync_dir(self.target.parent().expect("chemin d'objet"))?;
+        Ok(card)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Un objet ouvert. Il reste lisible même si sa clé est supprimée ou remplacée pendant la lecture.
+#[derive(Debug)]
+pub struct Reader {
+    file: File,
+    pub card: Card,
+    left: u64,
+}
+
+impl Reader {
+    fn new(mut file: File) -> Result<Self, StoreError> {
+        let damaged = |why: &str| StoreError::Damaged(why.to_owned());
+        let total = file.metadata()?.len();
+        if total < TAIL {
+            return Err(damaged("fichier trop court"));
+        }
+        let mut tail = [0u8; TAIL as usize];
+        file.seek(SeekFrom::Start(total - TAIL))?;
+        file.read_exact(&mut tail)?;
+        if &tail[36..] != MAGIC {
+            return Err(damaged("fin de fichier absente"));
+        }
+        let len = u64::from(u32::from_be_bytes(tail[32..36].try_into().expect("quatre octets")));
+        if len > MAX_CARD || len + TAIL > total {
+            return Err(damaged("description illisible"));
+        }
+        let mut json = vec![0u8; len as usize];
+        file.seek(SeekFrom::Start(total - TAIL - len))?;
+        file.read_exact(&mut json)?;
+        if Sha256::digest(&json).as_slice() != &tail[..32] {
+            return Err(damaged("description altérée"));
+        }
+        let card: Card = serde_json::from_slice(&json).map_err(|_| damaged("description illisible"))?;
+        if card.size != total - TAIL - len {
+            return Err(damaged("taille différente de la description"));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Self { file, left: card.size, card })
+    }
+
+    /// Le bloc suivant, vide à la fin.
+    pub fn next_block(&mut self) -> io::Result<Vec<u8>> {
+        let mut block = vec![0u8; self.left.min(BLOCK as u64) as usize];
+        self.file.read_exact(&mut block)?;
+        self.left -= block.len() as u64;
+        Ok(block)
+    }
+
+    /// Relit tout le contenu, compare son empreinte, puis revient au début.
+    pub fn check(&mut self) -> Result<(), StoreError> {
+        let mut sha = Sha256::new();
+        loop {
+            let block = self.next_block()?;
+            if block.is_empty() {
+                break;
+            }
+            sha.update(&block);
+        }
+        if hex(&sha.finalize()) != self.card.sha256 {
+            return Err(StoreError::Damaged("contenu altéré".into()));
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        self.left = self.card.size;
+        Ok(())
+    }
+}
+
+/// Chemin d'export d'une clé, sous le dossier donné. Un segment vide, `.` ou `..` est neutralisé.
+pub fn export_path(root: &Path, key: &str) -> PathBuf {
+    key.split('/').fold(root.to_owned(), |path, part| {
+        path.join(match part {
+            "" => "%",
+            "." => "%2E",
+            ".." => "%2E%2E",
+            _ => part,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(store: &Store, key: &str, body: &[u8]) -> Card {
+        let mut w = store.writer(key, "text/plain").unwrap();
+        w.write(body).unwrap();
+        w.commit(&Sha256::digest(body).into()).unwrap()
+    }
+
+    fn get(store: &Store, key: &str) -> Vec<u8> {
+        let mut r = store.read(key).unwrap().unwrap();
+        r.check().unwrap();
+        let mut out = Vec::new();
+        loop {
+            let block = r.next_block().unwrap();
+            if block.is_empty() {
+                return out;
+            }
+            out.extend(block);
+        }
+    }
+
+    fn tmp_files(dir: &Path) -> usize {
+        fs::read_dir(dir.join("tmp")).unwrap().count()
+    }
+
+    #[test]
+    fn rend_ce_qui_est_depose() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for size in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK + 7] {
+            let body: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+            let card = put(&store, "a/b", &body);
+            assert_eq!(card.size, size as u64);
+            assert_eq!(get(&store, "a/b"), body);
+        }
+        assert_eq!(tmp_files(dir.path()), 0);
+        assert!(store.delete("a/b").unwrap());
+        assert!(!store.delete("a/b").unwrap());
+        assert!(store.read("a/b").unwrap().is_none());
+    }
+
+    #[test]
+    fn une_cle_ne_sort_pas_du_dossier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // Une clé peut aussi être le préfixe d'une autre, ce qu'un dossier par segment ne permettrait pas.
+        for key in ["../../etc/passwd", "/absolue", "a", "a/b", "a//b", "é\u{202e}/x"] {
+            put(&store, key, key.as_bytes());
+        }
+        for key in ["../../etc/passwd", "/absolue", "a", "a/b", "a//b", "é\u{202e}/x"] {
+            assert_eq!(get(&store, key), key.as_bytes());
+        }
+        assert_eq!(export_path(Path::new("/x"), "../..//b"), Path::new("/x/%2E%2E/%2E%2E/%/b"));
+    }
+
+    #[test]
+    fn depot_abandonne_ou_faux_ne_laisse_rien() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "k", b"ancien");
+        let mut w = store.writer("k", "").unwrap();
+        w.write(b"nouv").unwrap();
+        assert_eq!(get(&store, "k"), b"ancien");
+        assert!(matches!(w.commit(&[0; 32]), Err(StoreError::Digest)));
+        let mut w = store.writer("k", "").unwrap();
+        w.write(b"nouv").unwrap();
+        drop(w);
+        assert_eq!(get(&store, "k"), b"ancien");
+        assert_eq!(tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn dossier_ouvert_une_seule_fois_et_restes_effaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        drop(store);
+        fs::write(dir.path().join("tmp/7"), "dépôt coupé").unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(tmp_files(dir.path()), 0);
+        store.writable().unwrap();
+        assert_eq!(tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn toute_alteration_est_vue() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "k", b"une preuve");
+        let path = store.path("k");
+        let good = fs::read(&path).unwrap();
+        let sound = || store.read("k").and_then(|r| r.unwrap().check()).is_ok();
+        assert!(sound());
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            fs::write(&path, &bad).unwrap();
+            assert!(!sound(), "octet {i} changé sans être vu");
+            fs::write(&path, &good[..i]).unwrap();
+            assert!(!sound(), "fichier coupé à {i} sans être vu");
+        }
+        fs::write(&path, &good).unwrap();
+        assert!(sound());
+        fs::copy(&path, store.path("autre")).unwrap();
+        assert!(store.read("autre").is_err());
+        let mut results = Vec::new();
+        store.each(|_, r| results.push(r.is_ok())).unwrap();
+        results.sort();
+        assert_eq!(results, [false, true]);
+    }
+
+    #[test]
+    fn lecture_en_cours_pendant_un_remplacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "k", b"un");
+        let mut r = store.read("k").unwrap().unwrap();
+        put(&store, "k", b"deux");
+        assert_eq!(r.next_block().unwrap(), b"un");
+    }
+}
