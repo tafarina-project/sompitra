@@ -21,8 +21,9 @@ fichiers et les rend intacts ; il ne fait rien d'autre. Il est écrit en Rust.
 
 > En malgache, *sompitra* est le silo où l'on garde la récolte.
 
-> **Jeune** : première version en décembre 2026. Les essais couvrent les arrêts brutaux du service et le disque plein, pas
-> une vraie coupure de courant. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
+> **Jeune** : première version en décembre 2026. Les essais couvrent les arrêts brutaux du service, le disque plein
+> et les coupures de courant sur une machine virtuelle, avec ext4 et XFS. Un disque qui annonce avoir écrit sans l'avoir
+> fait peut encore perdre des fichiers. Sauvegarder les objets, comme toute donnée que l'on ne peut pas recréer.
 
 ## Pour quel usage
 
@@ -138,6 +139,8 @@ docker build -t sompitra .
 cargo test
 cargo build --release
 python3 essais/robustesse.py target/release/sompitra
+docker build -t sompitra-coupure -f essais/coupure/Dockerfile essais
+docker run --rm -v "$PWD/target/release/sompitra:/sompitra:ro" sompitra-coupure ext4 5
 dotnet run --project essais/sdk-dotnet -- http://127.0.0.1:3900 <clé d'accès> <clé secrète>
 ```
 

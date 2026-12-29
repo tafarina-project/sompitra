@@ -1,6 +1,6 @@
 # Sur chaque pull request et sur main : les tests, puis l'image, éprouvée par le SDK AWS
-# pour .NET, par des requêtes hostiles, des accès concurrents, des arrêts brutaux et un disque plein.
-# Rien n'est publié.
+# pour .NET, par des requêtes hostiles, des accès concurrents, des arrêts brutaux, un disque plein
+# et des coupures de courant. Rien n'est publié.
 # Actions GitHub seulement, épinglées par SHA.
 name: Sompitra
 
@@ -45,6 +45,15 @@ jobs:
           sudo mkdir /mnt/petit
           sudo mount -t tmpfs -o size=30m,mode=1777 tmpfs /mnt/petit
           python3 essais/robustesse.py "$RUNNER_TEMP/sompitra" /mnt/petit
+      - name: Coupures de courant, sur une machine virtuelle
+        run: |
+          docker build -q -t coupure -f essais/coupure/Dockerfile essais
+          for systeme in ext4 xfs; do
+            docker run --rm -v "$RUNNER_TEMP/sompitra:/sompitra:ro" coupure "$systeme" 5 > "$RUNNER_TEMP/$systeme" 2>&1 &
+          done
+          wait
+          cat "$RUNNER_TEMP/ext4" "$RUNNER_TEMP/xfs"
+          [ "$(cat "$RUNNER_TEMP/ext4" "$RUNNER_TEMP/xfs" | grep -c '^ok ')" = 2 ] && ! grep -q ÉCHEC "$RUNNER_TEMP/ext4" "$RUNNER_TEMP/xfs"
       - name: Contrat avec le SDK AWS pour .NET
         run: |
           secret=$(openssl rand -hex 32)
