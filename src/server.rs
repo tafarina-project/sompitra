@@ -20,7 +20,7 @@ use tokio::time::timeout;
 
 use crate::config::Config;
 use crate::sigv4::{AuthError, Verifier, percent_decode};
-use crate::store::{Card, Store, StoreError};
+use crate::store::{Card, MAX_KEY, Store, StoreError};
 
 /// Connexions ouvertes et transferts simultanés : au-delà, on attend.
 const MAX_CONNECTIONS: usize = 512;
@@ -29,7 +29,6 @@ const MAX_TRANSFERS: usize = 64;
 const IDLE: Duration = Duration::from_secs(30);
 /// Délai laissé aux transferts en cours à l'arrêt du service.
 const DRAIN: Duration = Duration::from_secs(8);
-const MAX_KEY: usize = 1024;
 
 pub struct App {
     config: Config,

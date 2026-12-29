@@ -11,6 +11,7 @@ use sompitra::store::{Reader, Store, export_path};
 const USAGE: &str = "sompitra                    démarre le service
 sompitra verify             relit chaque objet et contrôle son empreinte
 sompitra export <dossier>   recopie chaque objet dans un fichier au nom de sa clé
+sompitra import <dossier>   range chaque fichier sous la clé de son chemin, service arrêté
 sompitra health             0 si le service répond et peut écrire
 sompitra version            version du programme";
 
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
         [] | ["serve"] => run(),
         ["verify"] => verify(),
         ["export", dir] => export(Path::new(dir)),
+        ["import", dir] => import(Path::new(dir)),
         ["health"] => health(),
         ["version"] => {
             println!("{}", env!("CARGO_PKG_VERSION"));
@@ -111,6 +113,21 @@ fn export(root: &Path) -> Result<(), String> {
         };
         copy(&mut reader).map_err(|e| format!("export vers {} : {e}", path.display()))
     })
+}
+
+/// L'inverse de l'export : pour reprendre les fichiers d'un autre stockage. Un objet de même clé est remplacé.
+fn import(root: &Path) -> Result<(), String> {
+    let dir = data();
+    let store = Store::open(Path::new(&dir)).map_err(|e| format!("dossier {dir} : {e}"))?;
+    let (mut count, mut bytes) = (0u64, 0u64);
+    store
+        .import(root, |card| {
+            count += 1;
+            bytes += card.size;
+        })
+        .map_err(|e| format!("import de {} interrompu après {count} objets : {e}", root.display()))?;
+    println!("{count} objets rangés ({bytes} octets)");
+    Ok(())
 }
 
 /// L'image n'a ni shell ni curl : le programme se contrôle lui-même.
