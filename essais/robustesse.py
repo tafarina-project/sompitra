@@ -59,10 +59,10 @@ def brut(texte, lire=True):
         return s.recv(4096) if lire else b""
 
 
-def lancer(dossier):
+def lancer(dossier, sortie=subprocess.DEVNULL):
     env = {"SOMPITRA_DATA": dossier, "SOMPITRA_LISTEN": f"127.0.0.1:{PORT}", "SOMPITRA_ACCESS_KEY": CLE,
            "SOMPITRA_SECRET_KEY": SECRET, "SOMPITRA_MAX_OBJECT_MB": "5"}
-    p = subprocess.Popen([BINAIRE], env=env, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen([BINAIRE], env=env, stdout=sortie)
     for _ in range(200):
         if subprocess.run([BINAIRE, "health"], env=env, stderr=subprocess.DEVNULL).returncode == 0:
             return p, env
@@ -111,6 +111,7 @@ def hostile(dossier):
     os.chmod(f"{dossier}/tmp", 0o500)
     if os.getuid() != 0:
         attendre("disque en lecture seule : dépôt refusé", demander("PUT", "/tafarina/z", b"z")[0] == 500)
+        time.sleep(1.1)  # le contrôle de santé vaut une seconde
         attendre("et service déclaré indisponible", subprocess.run([BINAIRE, "health"], env=env, capture_output=True).returncode == 1)
     os.chmod(f"{dossier}/tmp", 0o700)
     with tempfile.TemporaryDirectory() as sortie:
@@ -118,6 +119,15 @@ def hostile(dossier):
         attendre("fichier exporté sous sa clé", pathlib.Path(sortie, "k").read_bytes() == b"preuve")
     p.send_signal(signal.SIGTERM)
     attendre("arrêt propre", p.wait(10) == 0)
+
+
+def journal_ferme(dossier):
+    """Un journal qui ne peut plus s'écrire (disque plein, lecteur parti) ne doit pas arrêter le service."""
+    p, _ = lancer(dossier, sortie=subprocess.PIPE)
+    p.stdout.close()
+    attendre("journal fermé : dépôt et lecture", demander("PUT", "/tafarina/j", b"j")[0] == 200 and demander("GET", "/tafarina/j") == (200, b"j"))
+    p.send_signal(signal.SIGTERM)
+    attendre("journal fermé : arrêt propre", p.wait(10) == 0)
 
 
 def coupures(dossier, tours=25):
@@ -169,5 +179,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
+with tempfile.TemporaryDirectory() as d:
+    journal_ferme(d)
 with tempfile.TemporaryDirectory() as d:
     coupures(d)
