@@ -164,6 +164,60 @@ def client_qui_ne_lit_pas(dossier):
     p.wait(12)
 
 
+def places(dossier):
+    """Toutes les places prises par des connexions sans clé : un vrai client passe quand même."""
+    p, _ = lancer(dossier)
+    gros = os.urandom(5 << 20)
+    attendre("places : dépôt", demander("PUT", "/tafarina/gros", gros)[0] == 200)
+    # Un transfert signé, lu lentement pendant toute l'attaque.
+    lent = socket.socket()
+    lent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    lent.connect(("127.0.0.1", PORT))
+    entetes = "".join(f"{k}: {v}\r\n" for k, v in signer("GET", "/tafarina/gros").items())
+    lent.sendall(f"GET /tafarina/gros HTTP/1.1\r\n{entetes}Connection: close\r\n\r\n".encode())
+    recu = lent.recv(4096)
+    fini, ouvertes = threading.Event(), []
+
+    def attaquer():
+        while not fini.is_set():
+            try:
+                s = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+                s.sendall(random.choice([b"", b"GET / HTTP/1.1\r\nHo", b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"]))
+                ouvertes.append(s)
+            except OSError:
+                pass
+            if len(ouvertes) > 700:
+                ouvertes.pop(0).close()
+
+    fils = [threading.Thread(target=attaquer) for _ in range(4)]
+    for f in fils:
+        f.start()
+    while len(ouvertes) < 600:
+        time.sleep(0.01)
+    pire, bons = 0, 0
+    for _ in range(50):
+        t = time.monotonic()
+        try:
+            bons += demander("GET", "/tafarina/gros")[1] == gros
+        except (OSError, http.client.HTTPException):
+            pass
+        pire = max(pire, time.monotonic() - t)
+        if pire > 1:
+            break
+        recu += lent.recv(4096)
+    fini.set()
+    for f in fils:
+        f.join()
+    attendre("places prises : 50 vraies lectures servies, chacune en moins d'une seconde", bons == 50 and pire < 1, f"{bons}, {pire:.2f} s")
+    while bloc := lent.recv(1 << 20):
+        recu += bloc
+    attendre("places prises : le transfert signé en cours n'est pas coupé", recu.endswith(gros))
+    for s in [lent, *ouvertes]:
+        s.close()
+    p.send_signal(signal.SIGTERM)
+    attendre("places prises : arrêt propre", p.wait(12) == 0)
+
+
 def coupures(dossier, tours=25):
     """Tue le service en pleine écriture : tout dépôt confirmé doit être relu, aucun objet ne doit être abîmé."""
     confirmes, verrou, alea = {}, threading.Lock(), random.Random(1)
@@ -213,7 +267,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (journal_ferme, journal_bloque, client_qui_ne_lit_pas):
+for essai in (places, journal_ferme, journal_bloque, client_qui_ne_lit_pas):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:
