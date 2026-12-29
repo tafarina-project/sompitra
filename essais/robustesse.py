@@ -1,14 +1,20 @@
 """Requêtes hostiles et arrêts brutaux, contre le programme lui-même. Bibliothèque standard seulement.
 
-    python3 essais/robustesse.py target/release/sompitra
+    python3 essais/robustesse.py target/release/sompitra [petit disque]
+
+Le petit disque est un dossier vide, seul sur un disque de 20 à 100 Mo, que l'essai remplit. Sans lui, l'essai du
+disque plein n'est pas joué. Par exemple : sudo mount -t tmpfs -o size=30m,mode=1777 tmpfs /mnt/petit
 """
+import atexit
 import datetime
 import hashlib
 import hmac
 import http.client
+import multiprocessing
 import os
 import pathlib
 import random
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,6 +24,7 @@ import threading
 import time
 
 BINAIRE = str(pathlib.Path(sys.argv[1]).resolve())
+PETIT_DISQUE = sys.argv[2] if len(sys.argv) > 2 else None
 PORT = 13977
 CLE, SECRET = "essai", "0123456789abcdef" * 4
 
@@ -59,10 +66,11 @@ def brut(texte, lire=True):
         return s.recv(4096) if lire else b""
 
 
-def lancer(dossier, sortie=subprocess.DEVNULL):
+def lancer(dossier, sortie=subprocess.DEVNULL, erreurs=None):
     env = {"SOMPITRA_DATA": dossier, "SOMPITRA_LISTEN": f"127.0.0.1:{PORT}", "SOMPITRA_ACCESS_KEY": CLE,
            "SOMPITRA_SECRET_KEY": SECRET, "SOMPITRA_MAX_OBJECT_MB": "5"}
-    p = subprocess.Popen([BINAIRE], env=env, stdout=sortie)
+    p = subprocess.Popen([BINAIRE], env=env, stdout=sortie, stderr=erreurs)
+    atexit.register(p.kill)  # un essai qui échoue ne laisse pas le service tourner
     for _ in range(200):
         if subprocess.run([BINAIRE, "health"], env=env, stderr=subprocess.DEVNULL).returncode == 0:
             return p, env
@@ -162,6 +170,163 @@ def client_qui_ne_lit_pas(dossier):
     attendre("client qui ne lit pas : coupé", coupee)
     p.send_signal(signal.SIGTERM)
     p.wait(12)
+
+
+MORCEAUX = [b"\0", b"%", b"%2", b"%00", b"\r\n", b";", b",", b"=", b"/", b"\xff", b"9" * 25, b"-1", b"T", b"Z", "é".encode(),
+            b" " * 50, b"a" * 3000, b"Transfer-Encoding: chunked\r\n", b"Content-Length: 5\r\n", b"Expect: 100-continue\r\n"]
+
+
+def deformer(graine, combien=10_000):
+    """Envoie de vraies requêtes signées, abîmées au hasard. Rend le nombre de celles qui sont parties."""
+    alea, parties = random.Random(graine), 0
+    modeles = [b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"]
+    for methode in ("PUT", "GET", "HEAD", "DELETE"):
+        corps = b"abc" * 30 if methode == "PUT" else b""
+        entetes = "".join(f"{k}: {v}\r\n" for k, v in signer(methode, "/tafarina/f", corps).items())
+        modeles.append(f"{methode} /tafarina/f HTTP/1.1\r\n{entetes}Content-Length: {len(corps)}\r\n\r\n".encode() + corps)
+    for _ in range(combien):
+        texte = bytearray(alea.choice(modeles))
+        for _ in range(alea.randrange(1, 5)):
+            if not texte:
+                break
+            i = alea.randrange(len(texte))
+            geste = alea.randrange(4)
+            if geste == 0:
+                texte[i] = alea.randrange(256)
+            elif geste == 1:
+                texte[i:i] = alea.choice(MORCEAUX)
+            elif geste == 2:
+                del texte[i:i + alea.randrange(1, 30)]
+            else:
+                j = alea.randrange(len(texte))
+                texte[i:i] = texte[j:j + alea.randrange(80)]
+        try:
+            with socket.create_connection(("127.0.0.1", PORT), timeout=5) as s:
+                s.sendall(bytes(texte) * alea.choice([1, 1, 3]))
+                parties += 1
+                s.settimeout(0.02)
+                s.recv(4096)
+        except OSError:
+            pass
+    return parties
+
+
+def deformees(dossier):
+    """Aucune requête déformée ne doit faire paniquer le service, ni toucher un autre objet que celui qui est signé."""
+    with tempfile.TemporaryFile() as erreurs:
+        p, env = lancer(dossier, erreurs=erreurs)
+        demander("PUT", "/tafarina/temoin", b"temoin")
+        with multiprocessing.get_context("fork").Pool(8) as fils:
+            parties = sum(fils.map(deformer, range(8)))
+        attendre("requêtes déformées envoyées", parties > 70_000, parties)
+        attendre("requêtes déformées : le service répond", demander("GET", "/tafarina/temoin") == (200, b"temoin"))
+        attendre("requêtes déformées : l'objet signé est absent ou exact",
+                 demander("GET", "/tafarina/f")[1] == b"abc" * 30 or demander("GET", "/tafarina/f")[0] == 404)
+        objets = sum(f.is_file() for f in pathlib.Path(dossier, "objects").rglob("*"))
+        attendre("requêtes déformées : aucun autre objet", objets <= 2, objets)
+        attendre("requêtes déformées : verify", subprocess.run([BINAIRE, "verify"], env=env, capture_output=True).returncode == 0)
+        p.send_signal(signal.SIGTERM)
+        attendre("requêtes déformées : arrêt propre", p.wait(12) == 0)
+        attendre("requêtes déformées : aucun reste", not os.listdir(f"{dossier}/tmp"))
+        erreurs.seek(0)
+        texte = erreurs.read()
+        attendre("requêtes déformées : aucune panique", b"panicked" not in texte, texte[:500])
+
+
+def se_disputer(graine, combien=600):
+    """Dépose, lit et supprime trois clés au hasard. Chaque contenu porte l'empreinte de sa clé et de lui-même."""
+    alea, bilan = random.Random(graine), {}
+    for _ in range(combien):
+        cle, geste = f"/tafarina/c{alea.randrange(3)}", alea.random()
+        try:
+            if geste < 0.35:
+                suite = os.urandom(alea.choice([10, 60_000, 65_000, 300_000, 2_000_000]))
+                vu = "PUT", demander("PUT", cle, hashlib.sha256(cle.encode() + suite).digest() + suite)[0]
+            elif geste < 0.45:
+                vu = "DELETE", demander("DELETE", cle)[0]
+            else:
+                statut, corps = demander("GET", cle)
+                juste = statut != 200 or corps[:32] == hashlib.sha256(cle.encode() + corps[32:]).digest()
+                vu = "GET", statut if juste else "contenu faux"
+        except (OSError, http.client.HTTPException) as e:
+            vu = "coupure", type(e).__name__
+        bilan[vu] = bilan.get(vu, 0) + 1
+    return bilan
+
+
+def concurrence(dossier):
+    """Douze clients sur trois clés : jamais un contenu mêlé, coupé ou d'une autre clé, ni une erreur."""
+    p, env = lancer(dossier)
+    with multiprocessing.get_context("fork").Pool(12) as fils:
+        travail, controles = fils.map_async(se_disputer, range(12), chunksize=1), []
+        while not travail.ready():
+            controles.append(subprocess.run([BINAIRE, "verify"], env=env, capture_output=True).returncode)
+            travail.wait(0.5)
+        bilan = {}
+        for un in travail.get():
+            for vu, n in un.items():
+                bilan[vu] = bilan.get(vu, 0) + n
+    permis = {("PUT", 200), ("DELETE", 204), ("GET", 200), ("GET", 404)}
+    attendre(f"{sum(bilan.values())} opérations concurrentes, toutes justes", set(bilan) == permis, bilan)
+    attendre("concurrence : verify pendant et après", not any(controles)
+             and subprocess.run([BINAIRE, "verify"], env=env, capture_output=True).returncode == 0, controles)
+    p.send_signal(signal.SIGTERM)
+    attendre("concurrence : arrêt propre", p.wait(12) == 0)
+    attendre("concurrence : aucun reste", not os.listdir(f"{dossier}/tmp"))
+
+
+def disque_plein(petit):
+    """Disque plein : les dépôts sont refusés sans rien abîmer ni laisser, et tout repart dès qu'il y a de la place."""
+    taille = shutil.disk_usage(petit).total
+    if not os.path.ismount(petit) or not 20 << 20 <= taille <= 100 << 20 or os.listdir(petit):
+        raise SystemExit(f"ÉCHEC : {petit} n'est pas un disque à part, vide, de 20 à 100 Mo")
+    with tempfile.TemporaryDirectory(dir=petit) as dossier, tempfile.TemporaryFile() as erreurs:
+        p, env = lancer(dossier, erreurs=erreurs)
+
+        def sante():
+            time.sleep(1.1)  # le contrôle de santé vaut une seconde
+            return subprocess.run([BINAIRE, "health"], env=env, capture_output=True).returncode
+
+        def deposer(cle, corps):
+            # Refusé en plein envoi, le client voit la réponse 500 ou la connexion fermée, selon l'instant.
+            try:
+                return demander("PUT", cle, corps)[0]
+            except (BrokenPipeError, ConnectionResetError):
+                return 500
+
+        def restes():
+            fin = time.monotonic() + 2
+            while os.listdir(f"{dossier}/tmp") and time.monotonic() < fin:
+                time.sleep(0.05)
+            return os.listdir(f"{dossier}/tmp")
+
+        gros, ranges = os.urandom(4 << 20), 0
+        while (statut := deposer(f"/tafarina/{ranges}", gros)) == 200:
+            ranges += 1
+        attendre(f"disque plein après {ranges} dépôts : le suivant est refusé", statut == 500 and ranges > 2, statut)
+        attendre("disque plein : le dépôt refusé n'existe pas", demander("GET", f"/tafarina/{ranges}")[0] == 404)
+        attendre("disque plein : remplacement refusé", deposer("/tafarina/0", gros[::-1]) == 500)
+        attendre("disque plein : l'ancien contenu reste", demander("GET", "/tafarina/0") == (200, gros))
+        attendre("disque plein : aucun reste", not restes())
+        # Plein à l'octet près : le témoin du contrôle de santé ne s'écrit plus non plus.
+        bouchon = pathlib.Path(petit, "bouchon")
+        with bouchon.open("wb", buffering=0) as f:
+            try:
+                while f.write(bytes(4096)):
+                    pass
+            except OSError:
+                pass
+        attendre("plus un octet : service déclaré indisponible", sante() == 1 and sante() == 1)
+        attendre("plus un octet : lecture servie", demander("GET", "/tafarina/0") == (200, gros))
+        attendre("plus un octet : aucun reste", not restes(), restes())
+        attendre("plus un octet : suppression", demander("DELETE", "/tafarina/1")[0] == 204)
+        bouchon.unlink()
+        attendre("place rendue : dépôt et santé", demander("PUT", "/tafarina/1", gros)[0] == 200 and sante() == 0)
+        attendre("place rendue : verify", subprocess.run([BINAIRE, "verify"], env=env, capture_output=True).returncode == 0)
+        p.send_signal(signal.SIGTERM)
+        attendre("disque plein : arrêt propre", p.wait(12) == 0)
+        erreurs.seek(0)
+        attendre("disque plein : aucune panique", b"panicked" not in erreurs.read())
 
 
 def places(dossier):
@@ -267,8 +432,12 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (places, journal_ferme, journal_bloque, client_qui_ne_lit_pas):
+for essai in (deformees, concurrence, places, journal_ferme, journal_bloque, client_qui_ne_lit_pas):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:
     coupures(d)
+if PETIT_DISQUE:
+    disque_plein(PETIT_DISQUE)
+else:
+    print("--    disque plein : non joué, aucun petit disque donné")
