@@ -12,6 +12,18 @@ busybox mount -t "$systeme" /dev/vda /data || echo "MONTAGE REFUSE"
 export SOMPITRA_DATA=/data SOMPITRA_ACCESS_KEY=essai SOMPITRA_MAX_OBJECT_MB=5
 export SOMPITRA_SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 if [ -d /data/objects ]; then /sompitra verify; echo "VERIFY $?"; fi
+# Une machine qui vit encore après 60 secondes ne répond pas : dire pourquoi.
+(
+    busybox sleep 60
+    echo "DIAGNOSTIC $(busybox date)"
+    busybox ps
+    busybox netstat -tan
+    busybox ip addr
+    busybox ip neigh
+    /sompitra health; echo "HEALTH $?"
+    echo 8 > /proc/sys/kernel/printk
+    echo w > /proc/sysrq-trigger
+) &
 /sompitra > /dev/null
 echo "SERVICE ARRETE $?"
 busybox sleep 1000

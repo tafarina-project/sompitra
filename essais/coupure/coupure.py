@@ -61,15 +61,19 @@ def allumer(disque):
         "-drive", f"file=nbd+unix:///?socket={TRAVAIL}/disque,format=raw,if=virtio,cache=writeback",
         "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{PORT}-10.0.2.15:3900",
     ])
-    fin = time.monotonic() + 90
+    fin, dernier = time.monotonic() + 90, None
     while time.monotonic() < fin and machine.poll() is None:
         try:
-            if demander("GET", "/tafarina/absent")[0] == 404:
+            dernier = demander("GET", "/tafarina/absent")
+            if dernier[0] == 404:
                 return machine
-        except (OSError, http.client.HTTPException):
+            time.sleep(0.5)
+        except (OSError, http.client.HTTPException) as e:
+            dernier = repr(e)
             time.sleep(0.05)
+    etat = machine.poll()
     machine.kill()
-    raise SystemExit(f"ÉCHEC : la machine ne démarre pas\n{CONSOLE.read_text(errors='replace')[-3000:]}")
+    raise SystemExit(f"ÉCHEC : la machine ne démarre pas (QEMU : {etat}, dernière réponse : {dernier})\n{CONSOLE.read_text(errors='replace')[-3000:]}")
 
 
 def ecrire(graine, fil, etats, fini):
