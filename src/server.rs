@@ -22,10 +22,12 @@ use tokio::time::{Sleep, sleep, timeout};
 
 use crate::config::Config;
 use crate::journal;
+use crate::seats::{Seat, Seats, Work};
 use crate::sigv4::{AuthError, Verifier, percent_decode};
 use crate::store::{Card, MAX_KEY, Store, StoreError};
 
-/// Connexions ouvertes et transferts simultanés : au-delà, on attend.
+/// Connexions ouvertes et transferts simultanés. Au-delà, une connexion inutile cède sa place, un
+/// transfert attend.
 const MAX_CONNECTIONS: usize = 512;
 const MAX_TRANSFERS: usize = 64;
 /// Un client muet, à la lecture comme à l'écriture, est coupé.
@@ -53,6 +55,8 @@ type Reply = Response<Either<Full<Bytes>, FileBody>>;
 pub struct FileBody {
     blocks: mpsc::Receiver<std::io::Result<Bytes>>,
     left: u64,
+    /// La connexion travaille jusqu'au dernier octet envoyé.
+    _work: Work,
 }
 
 impl Body for FileBody {
@@ -87,16 +91,22 @@ impl Body for FileBody {
 /// garderait sa place sans fin, même sans clé.
 struct Timed {
     stream: TcpStream,
+    seat: Arc<Seat>,
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl Timed {
     fn watch<T>(&mut self, cx: &mut Context<'_>, done: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if done.is_ready() {
-            self.stalled = None;
+            if self.stalled.take().is_some() {
+                self.seat.stalled(false);
+            }
             return done;
         }
-        let stalled = self.stalled.get_or_insert_with(|| Box::pin(sleep(IDLE)));
+        let stalled = self.stalled.get_or_insert_with(|| {
+            self.seat.stalled(true);
+            Box::pin(sleep(IDLE))
+        });
         stalled.as_mut().poll(cx).map(|()| Err(io::ErrorKind::TimedOut.into()))
     }
 }
@@ -191,14 +201,14 @@ impl App {
         }
     }
 
-    async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
+    async fn handle(self: Arc<Self>, req: Request<Incoming>, seat: Arc<Seat>) -> Result<Reply, Infallible> {
         let started = Instant::now();
         let id = format!("{:016X}", self.requests.fetch_add(1, Ordering::Relaxed));
         let (method, path) = (req.method().clone(), req.uri().path().to_owned());
         if path == "/health" && method == Method::GET {
             return Ok(self.health().await);
         }
-        let mut reply = self.route(req).await.unwrap_or_else(|Failure(status, code, message)| {
+        let mut reply = self.route(req, &seat).await.unwrap_or_else(|Failure(status, code, message)| {
             let xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message><RequestId>{id}</RequestId></Error>"
             );
@@ -245,7 +255,7 @@ impl App {
         r
     }
 
-    async fn route(self: &Arc<Self>, req: Request<Incoming>) -> Result<Reply, Failure> {
+    async fn route(self: &Arc<Self>, req: Request<Incoming>, seat: &Arc<Seat>) -> Result<Reply, Failure> {
         let (path, query) = (req.uri().path(), req.uri().query().unwrap_or(""));
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let c = &self.config;
@@ -256,6 +266,7 @@ impl App {
             req.headers(),
             now,
         )?;
+        let work = seat.work();
 
         // `x-id` ne fait que nommer l'opération ; tout autre paramètre en demanderait une que nous n'avons pas.
         if query.split('&').any(|p| !p.is_empty() && !p.starts_with("x-id=")) {
@@ -282,8 +293,8 @@ impl App {
         let key = key.to_owned();
         match *req.method() {
             Method::PUT => self.put(key, body_hash, req).await,
-            Method::GET => self.get(key, true).await,
-            Method::HEAD => self.get(key, false).await,
+            Method::GET => self.get(key, Some(work)).await,
+            Method::HEAD => self.get(key, None).await,
             Method::DELETE => self.delete(key).await,
             _ => Err(Failure(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "Méthode non prise en charge.")),
         }
@@ -367,7 +378,8 @@ impl App {
         Ok(reply)
     }
 
-    async fn get(self: &Arc<Self>, key: String, with_body: bool) -> Result<Reply, Failure> {
+    async fn get(self: &Arc<Self>, key: String, body: Option<Work>) -> Result<Reply, Failure> {
+        let with_body = body.is_some();
         let permit = self.permit().await?;
         let app = self.clone();
         let (found, card) = oneshot::channel::<Result<Option<(Card, Option<Vec<u8>>)>, StoreError>>();
@@ -402,10 +414,10 @@ impl App {
             }
         });
         let (card, small) = card.await.map_err(|_| Failure::INTERNAL)??.ok_or(Failure::NO_KEY)?;
-        let mut reply = Response::new(match small {
-            Some(content) => Either::Left(Full::from(content)),
-            None if with_body => Either::Right(FileBody { blocks, left: card.size }),
-            None => Either::Left(Full::default()),
+        let mut reply = Response::new(match (small, body) {
+            (Some(content), _) => Either::Left(Full::from(content)),
+            (None, Some(work)) => Either::Right(FileBody { blocks, left: card.size, _work: work }),
+            (None, None) => Either::Left(Full::default()),
         });
         let h = reply.headers_mut();
         h.insert(header::ETAG, etag(&card)?);
@@ -461,13 +473,10 @@ fn etag(card: &Card) -> Result<HeaderValue, Failure> {
 /// Sert jusqu'à ce que `stop` se termine, puis laisse finir les requêtes en cours.
 pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Output = ()>) {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let seats = Seats::default();
     let (closing, _) = watch::channel(false);
     let mut stop = std::pin::pin!(stop);
-    loop {
-        let permit = tokio::select! {
-            p = connections.clone().acquire_owned() => p.expect("sémaphore jamais fermé"),
-            () = &mut stop => break,
-        };
+    'open: loop {
         let stream = tokio::select! {
             s = listener.accept() => match s {
                 Ok((stream, _)) => stream,
@@ -480,20 +489,35 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Outpu
             },
             () = &mut stop => break,
         };
+        let permit = loop {
+            if let Ok(permit) = connections.clone().try_acquire_owned() {
+                break permit;
+            }
+            seats.free_one();
+            // Si toutes les places travaillent, l'une d'elles pourra partir un peu plus tard.
+            tokio::select! {
+                p = connections.clone().acquire_owned() => break p.expect("sémaphore jamais fermé"),
+                () = sleep(Duration::from_millis(100)) => (),
+                () = &mut stop => break 'open,
+            }
+        };
         let _ = stream.set_nodelay(true);
-        let (app, mut closed) = (app.clone(), closing.subscribe());
+        let (app, seat, mut closed) = (app.clone(), seats.take(), closing.subscribe());
         tokio::spawn(async move {
             let _permit = permit;
-            let service = service_fn(move |req| app.clone().handle(req));
+            let timed = Timed { stream, seat: seat.clone(), stalled: None };
+            let of_service = seat.clone();
+            let service = service_fn(move |req| app.clone().handle(req, of_service.clone()));
             let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(IDLE)
                 .max_buf_size(64 * 1024)
-                .serve_connection(TokioIo::new(Timed { stream, stalled: None }), service);
+                .serve_connection(TokioIo::new(timed), service);
             let mut connection = std::pin::pin!(connection);
             // Une connexion coupée par le client n'est pas une erreur du service.
             tokio::select! {
                 _ = connection.as_mut() => return,
+                () = seat.asked_to_leave() => return,
                 _ = closed.wait_for(|c| *c) => connection.as_mut().graceful_shutdown(),
             }
             let _ = connection.await;

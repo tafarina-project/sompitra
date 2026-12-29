@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod journal;
+pub mod seats;
 pub mod server;
 pub mod sigv4;
 pub mod store;
