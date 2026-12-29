@@ -50,10 +50,20 @@ Dans Tafarina, Administration › Messagerie et stockage : adresse `http://sompi
 | `sompitra` | Démarre le service |
 | `sompitra verify` | Relit chaque objet et contrôle son empreinte |
 | `sompitra export <dossier>` | Recopie chaque objet dans un fichier au nom de sa clé |
+| `sompitra import <dossier>` | L'inverse de l'export, service arrêté : range chaque fichier sous la clé de son chemin |
 | `sompitra health` | 0 si le service répond et peut écrire ; aussi `GET /health` |
 
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
 absent, et `sompitra verify` contrôle la copie.
+
+## Reprendre les fichiers d'un autre stockage
+
+Copier le seau dans un dossier, par exemple avec `rclone copy`, puis le ranger avant de démarrer le
+service. Le dossier doit être lisible par l'utilisateur 10001.
+
+```bash
+docker run --rm -v objets:/data -v "$PWD/reprise":/reprise:ro sompitra import /reprise
+```
 
 ## Construire et éprouver
 

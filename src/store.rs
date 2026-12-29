@@ -22,6 +22,8 @@ const MAGIC: &[u8; 8] = b"SOMPITR1";
 const TAIL: u64 = 32 + 4 + 8;
 const MAX_CARD: u64 = 16 * 1024;
 const BLOCK: usize = 64 * 1024;
+/// Longueur maximale d'une clé, celle de S3.
+pub const MAX_KEY: usize = 1024;
 
 /// Description d'un objet, écrite avec lui.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +173,45 @@ impl Store {
                     Ok(r)
                 });
                 f(&path, checked);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Range chaque fichier d'un dossier sous la clé de son chemin. S'arrête à la première erreur ; relancé,
+    /// il reprend tout. Un lien ou un fichier spécial est refusé : il pourrait mener hors du dossier.
+    pub fn import(&self, root: &Path, mut done: impl FnMut(Card)) -> Result<(), StoreError> {
+        let mut dirs = vec![root.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let (path, kind) = (entry.path(), entry.file_type()?);
+                if kind.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let refused = |why: &str| StoreError::Io(io::Error::other(format!("{} : {why}", path.display())));
+                if !kind.is_file() {
+                    return Err(refused("ni fichier, ni dossier"));
+                }
+                let key = path.strip_prefix(root).ok().and_then(Path::to_str).ok_or_else(|| refused("nom illisible"))?;
+                if key.len() > MAX_KEY {
+                    return Err(refused("chemin de plus de 1024 octets"));
+                }
+                let mut source = File::open(&path)?;
+                let mut writer = self.writer(key, "application/octet-stream")?;
+                let mut block = vec![0u8; BLOCK];
+                loop {
+                    let n = source.read(&mut block)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write(&block[..n])?;
+                }
+                let sha = writer.sha.clone().finalize().into();
+                done(writer.commit(&sha)?);
             }
         }
         Ok(())
@@ -427,6 +468,25 @@ mod tests {
         store.each(|_, r| results.push(r.is_ok())).unwrap();
         results.sort();
         assert_eq!(results, [false, true]);
+    }
+
+    #[test]
+    fn importe_un_dossier_sous_les_cles_de_ses_chemins() {
+        let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "pieces/1/a", b"ancien");
+        fs::create_dir_all(files.path().join("pieces/1")).unwrap();
+        fs::write(files.path().join("pieces/1/a"), b"nouveau").unwrap();
+        fs::write(files.path().join("vide"), b"").unwrap();
+        let mut keys = Vec::new();
+        store.import(files.path(), |card| keys.push(card.key)).unwrap();
+        keys.sort();
+        assert_eq!(keys, ["pieces/1/a", "vide"]);
+        assert_eq!(get(&store, "pieces/1/a"), b"nouveau");
+        std::os::unix::fs::symlink("/etc/passwd", files.path().join("lien")).unwrap();
+        assert!(store.import(files.path(), |_| ()).is_err());
+        assert!(store.read("lien").unwrap().is_none());
+        assert_eq!(tmp_files(dir.path()), 0);
     }
 
     #[test]
