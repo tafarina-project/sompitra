@@ -140,6 +140,27 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
 du service (10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
 
+## Garder une copie de secours sur un second serveur
+
+Un Sompitra n'utilise qu'un disque, sur une seule machine. `rsync` 3.2.4 ou plus peut tenir une copie à jour ailleurs,
+service en marche. Sur le serveur principal, en root, à intervalle régulier :
+
+```bash
+D=/srv/sompitra    # le dossier des objets, ici le même sur les deux serveurs ; y créer « tmp » sur le second
+[ -e $D/lock ] && rsync -a --numeric-ids --delete --fsync --modify-window=-1 --temp-dir=tmp \
+  --exclude=/tmp --exclude=/lock $D/ secours:$D/
+```
+
+- `[ -e $D/lock ]` évite de vider la copie quand le disque principal n'est pas monté.
+- `--modify-window=-1` est **indispensable** : sans lui, `rsync` manque un objet remplacé dans la même seconde par
+  un autre de même taille.
+- Le code 24, « file has vanished », est normal : un objet a été supprimé pendant la copie.
+
+Sur le second serveur, laisser Sompitra arrêté et lancer `sompitra verify` de temps en temps. Pour prendre le relais :
+arrêter le premier service et la copie, démarrer Sompitra sur le second avec les mêmes clés, puis y envoyer
+l'application. **Les dépôts faits depuis la dernière copie sont perdus.** Ce n'est pas une sauvegarde : une suppression
+par erreur est copiée aussi.
+
 ## Reprendre les fichiers d'un autre stockage
 
 Copier le seau dans un dossier, par exemple avec `rclone copy`, puis le ranger avant de démarrer le
