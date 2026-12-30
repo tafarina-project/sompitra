@@ -132,6 +132,7 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `SOMPITRA_LISTEN` | `0.0.0.0:3900` | Adresse d'écoute |
 | `SOMPITRA_REPORT_LISTEN` | aucune | Adresse du [rapport](#surveiller), par exemple `0.0.0.0:9100` |
 | `SOMPITRA_CHECK_HOURS` | `0` | Heures entre deux relectures de tous les objets ; `0` : jamais, `168` : chaque semaine |
+| `SOMPITRA_KEEP_DAYS` | `0` | Jours de [garde](#garder-des-sauvegardes-intactes) des objets déposés, 36500 au plus ; 0 : aucune |
 
 | Commande | Effet |
 |---|---|
@@ -166,6 +167,22 @@ Avec `SOMPITRA_CHECK_HOURS`, le service relit tous les objets au démarrage puis
 seconde au plus. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
 À surveiller : `sompitra_objects_damaged` au-dessus de zéro, `sompitra_disk_free_bytes` qui baisse, et les réponses
 `5xx` de `sompitra_requests_total`.
+## Garder des sauvegardes intactes
+
+Avec `SOMPITRA_KEEP_DAYS=30`, un objet déposé ne peut être ni supprimé ni remplacé pendant trente jours : la demande
+reçoit `AccessDenied`. Un programme malveillant qui a volé la clé ne peut donc pas effacer les sauvegardes. Renvoyer
+le même contenu réussit, sans repousser l'échéance.
+
+L'échéance est écrite avec l'objet : changer ou retirer le réglage ne libère pas ce qui est déjà gardé, et n'allonge
+rien. Les objets déposés avant le réglage ne sont pas gardés.
+
+- **Un Sompitra réservé aux sauvegardes** : ne pas l'employer pour les fichiers d'une application qui doit pouvoir
+  les supprimer, par exemple à la demande d'une personne.
+- **Un nom nouveau à chaque sauvegarde**, avec la date : le même nom serait refusé.
+- **Prévoir le disque** : rien ne se libère avant l'échéance, pas même ce qu'un voleur de clé aurait déposé.
+- **Ce que la garde n'empêche pas** : root ou le compte du service peuvent effacer les fichiers, et avancer l'horloge
+  de la machine libère les objets. Mettre ce Sompitra sur une autre machine que celle qu'il protège.
+- L'échéance passée, l'objet reste : c'est à l'application de le supprimer.
 
 ## Garder une copie de secours sur un second serveur
 
@@ -220,7 +237,7 @@ docker run --rm -v "$PWD/target/release/sompitra:/sompitra:ro" sompitra-coupure 
 dotnet run --project essais/sdk-dotnet -- http://127.0.0.1:3900 <clé d'accès> <clé secrète>
 ```
 
-Les choix et leurs raisons : [ADR-0001](docs/decisions/adr-0001-un-moteur-s3-reduit-au-besoin.md).
+Les choix et leurs raisons : [docs/decisions](docs/decisions).
 
 Signaler une faille : [SECURITY.md](SECURITY.md), jamais dans une issue publique.
 
