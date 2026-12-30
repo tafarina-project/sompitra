@@ -52,10 +52,9 @@ Il n'en dépend pas.
 Liste des objets, dépôt en plusieurs parties, liens signés, lecture partielle, métadonnées, versions,
 dépôts et suppressions sous condition, plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre
 reçoit une erreur `NotImplemented`, tout comme un dépôt avec `Content-Encoding`, `Content-Disposition` ou
-`Cache-Control`. Seuls sont ignorés, à la lecture, `Range`, `If-None-Match` et `If-Modified-Since` : l'objet est
-rendu en entier. Le service parle HTTP : le garder sur un
-réseau interne, ou derrière un proxy qui porte le HTTPS. Le HTTPS change la signature de certains
-clients : voir le [tableau des clients](#brancher-une-application).
+`Cache-Control`. Seuls sont ignorés, à la lecture, `If-None-Match` et `If-Modified-Since` : l'objet est rendu en
+entier. Le service parle HTTP : le garder sur un réseau interne, ou derrière un proxy qui porte le HTTPS. Le
+HTTPS change la signature de certains clients : voir le [tableau des clients](#brancher-une-application).
 
 ## Essayer
 
@@ -109,7 +108,11 @@ builder.authSchemeProvider((S3AuthSchemeProvider) p -> parDefaut.resolveAuthSche
 
 Les outils d'envoi des SDK découpent les gros fichiers, ce qui est refusé. Relever leur seuil au-dessus de la
 taille maximale d'un objet : `multipart_threshold` pour `upload_file` de boto3 (8 Mo par défaut), `partSize` pour
-`Upload` en JavaScript et `PartSize` pour `manager.Uploader` en Go (5 Mo).
+`Upload` en JavaScript et `PartSize` pour `manager.Uploader` en Go (5 Mo). Le même réglage de boto3 vaut pour
+`download_file`, qui lit sinon les gros fichiers par morceaux.
+
+> **Avec la v0.1.1, ne pas lire par morceaux** : elle rend l'objet entier à chaque morceau, et `download_file` de
+> boto3 écrit alors, sans erreur, un fichier faux dès 8 Mo. Relever `multipart_threshold`, ou prendre `get_object`.
 
 Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreur `NotImplemented`.
 

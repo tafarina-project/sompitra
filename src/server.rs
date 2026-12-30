@@ -443,28 +443,28 @@ impl App {
 
 /// En-têtes dont l'effet serait perdu en silence : mieux vaut refuser que faire croire.
 fn asks_unsupported(method: &Method, headers: &HeaderMap) -> bool {
-    // Une condition ignorée ferait écrire, effacer ou rendre un autre objet que celui attendu. À la lecture,
-    // `If-None-Match` et `If-Modified-Since` n'évitent qu'un transfert : les ignorer est permis.
-    const CONDITIONS: [&str; 3] = ["if-match", "if-unmodified-since", "x-amz-if-"];
-    const WRITE_CONDITIONS: [&str; 2] = ["if-none-match", "if-modified-since"];
-    const DESCRIPTION: [&str; 12] = [
-        "cache-control",
-        "content-disposition",
-        "content-encoding",
-        "content-language",
-        "expires",
-        "x-amz-meta-",
-        "x-amz-copy-",
-        "x-amz-server-side-",
-        "x-amz-object-lock-",
-        "x-amz-tagging",
-        "x-amz-acl",
-        "x-amz-grant-",
+    // Les seuls en-têtes propres à S3 qui ne demandent rien, ou rien que Sompitra ne fasse déjà.
+    const HARMLESS: [&str; 7] = [
+        "x-amz-date",
+        "x-amz-content-sha256",
+        "x-amz-checksum-",
+        "x-amz-sdk-checksum-algorithm",
+        "x-amz-user-agent",
+        "x-amz-storage-class",
+        "x-amz-expected-bucket-owner",
     ];
+    // Un client qui lit par morceaux colle les réponses bout à bout : l'objet rendu en entier à chaque fois
+    // donnerait un faux fichier. Une condition ignorée ferait écrire, effacer ou rendre un autre objet.
+    const ALWAYS: [&str; 3] = ["range", "if-match", "if-unmodified-since"];
+    // À la lecture, ces conditions n'évitent qu'un transfert : les ignorer est permis.
+    const WRITING: [&str; 2] = ["if-none-match", "if-modified-since"];
+    const DESCRIPTION: [&str; 5] = ["cache-control", "content-disposition", "content-encoding", "content-language", "expires"];
     let reading = matches!(*method, Method::GET | Method::HEAD);
-    headers.keys().any(|k| {
-        let starts = |list: &[&str]| list.iter().any(|p| k.as_str().starts_with(p));
-        starts(&CONDITIONS) || (!reading && starts(&WRITE_CONDITIONS)) || (*method == Method::PUT && starts(&DESCRIPTION))
+    headers.keys().map(|k| k.as_str()).any(|k| {
+        (k.starts_with("x-amz-") && !HARMLESS.iter().any(|p| k.starts_with(p)))
+            || ALWAYS.contains(&k)
+            || (!reading && WRITING.contains(&k))
+            || (*method == Method::PUT && DESCRIPTION.contains(&k))
     })
 }
 
