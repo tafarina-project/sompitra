@@ -65,7 +65,7 @@ des clients](#brancher-une-application).
 export CLE_SECRETE="$(openssl rand -hex 32)"    # à garder : l'application en a besoin
 docker run -d --name sompitra --read-only --cap-drop ALL -v objets:/data -p 127.0.0.1:3900:3900 \
   -e SOMPITRA_BUCKET=fichiers -e SOMPITRA_ACCESS_KEY=mon-application -e SOMPITRA_SECRET_KEY="$CLE_SECRETE" \
-  ghcr.io/tafarina-project/sompitra:v0.1.1
+  ghcr.io/tafarina-project/sompitra:v0.1.2
 ```
 
 Puis, en Python avec boto3 :
@@ -114,7 +114,7 @@ taille maximale d'un objet : `multipart_threshold` pour `upload_file` de boto3 (
 `Upload` en JavaScript et `PartSize` pour `manager.Uploader` en Go (5 Mo). Le même réglage de boto3 vaut pour
 `download_file`, qui lit sinon les gros fichiers par morceaux.
 
-> **Avec la v0.1.1, ne pas lire par morceaux** : elle rend l'objet entier à chaque morceau, et `download_file` de
+> **Avec la v0.1.0 et la v0.1.1, ne pas lire par morceaux** : elles rendent l'objet entier à chaque morceau, et `download_file` de
 > boto3 écrit alors, sans erreur, un fichier faux dès 8 Mo. Relever `multipart_threshold`, ou prendre `get_object`.
 
 Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreur `NotImplemented`.
@@ -147,15 +147,15 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 comme `a` quand `a/b` existe aussi, est signalé et non exporté. Pour déplacer ou sauvegarder, copier plutôt le dossier.
 
 **Limites** : 512 connexions, dont 192 dépôts ou grandes lectures à la fois. Au-delà, une demande attend 30 secondes
-au plus, puis reçoit `SlowDown` ; les petites lectures, `HEAD` et les suppressions passent quand même. Un client qui n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne
-l'est pas.
+au plus, puis reçoit `SlowDown` ; les petites lectures, `HEAD` et les suppressions passent quand même. Un client qui
+n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne l'est pas.
 
 **En cas d'erreur 500 ou de connexion coupée pendant un dépôt**, l'ancien objet ou le nouveau peut être en place, jamais
 un mélange des deux : renvoyer le dépôt.
 
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
-absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
-du service (10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
+absent, et `sompitra verify` contrôle la copie. Depuis la 0.1.2, seuls le compte du service
+(10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
 
 ## Surveiller
 
@@ -219,13 +219,13 @@ service. Le dossier doit être lisible par l'utilisateur 10001.
 
 ```bash
 docker run --rm -v objets:/data -v "$PWD/reprise":/reprise:ro \
-  ghcr.io/tafarina-project/sompitra:v0.1.1 import /reprise
+  ghcr.io/tafarina-project/sompitra:v0.1.2 import /reprise
 ```
 
 ## Vérifier, construire et éprouver
 
 ```bash
-gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.1 --repo tafarina-project/sompitra
+gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.2 --repo tafarina-project/sompitra
 ```
 
 ```bash
