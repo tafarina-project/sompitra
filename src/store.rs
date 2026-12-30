@@ -127,17 +127,28 @@ fn epoch() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// La fiche de l'objet rangé là, s'il est encore gardé. Si la garde est en service, un objet dont la fiche est
-/// abîmée est une erreur : dans le doute, il reste en place.
+/// La fiche de l'objet rangé là, s'il est encore gardé. Un objet illisible n'empêche pas de le remplacer ni de le
+/// supprimer, sauf si la garde est en service : dans le doute, il reste alors en place.
 fn kept(path: &Path, keeping: bool) -> Result<Option<Card>, StoreError> {
-    let file = match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    match Reader::new(file) {
+    match File::open(path).map_err(StoreError::from).and_then(Reader::new) {
         Ok(r) => Ok(Some(r.card).filter(|c| c.keep_until.is_some_and(|end| end > epoch()))),
-        Err(StoreError::Damaged(_)) if !keeping => Ok(None),
+        Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if !keeping && unreadable(&e) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// Le défaut vient de l'objet lui-même. Une erreur passagère, comme trop de fichiers ouverts, n'en est pas un : la
+/// prendre pour tel ferait effacer un objet gardé.
+fn unreadable(e: &StoreError) -> bool {
+    const EIO: i32 = 5;
+    const EACCES: i32 = 13;
+    const EBADMSG: i32 = 74;
+    const EUCLEAN: i32 = 117;
+    match e {
+        StoreError::Damaged(_) => true,
+        StoreError::Io(e) => matches!(e.raw_os_error(), Some(EIO | EACCES | EBADMSG | EUCLEAN)),
+        _ => false,
     }
 }
 
@@ -351,6 +362,19 @@ impl Writer {
         self.md5.clone().finalize().into()
     }
 
+    /// Écrit la fiche après le contenu, à la place de la précédente s'il y en a une, et attend le disque.
+    fn describe(&mut self, card: &Card) -> io::Result<()> {
+        let json = serde_json::to_vec(card)?;
+        let mut tail = Sha256::digest(&json).to_vec();
+        tail.extend((json.len() as u32).to_be_bytes());
+        tail.extend(MAGIC);
+        self.file.set_len(self.size)?;
+        self.file.seek(SeekFrom::Start(self.size))?;
+        self.file.write_all(&json)?;
+        self.file.write_all(&tail)?;
+        self.file.sync_all()
+    }
+
     /// Range l'objet si son contenu a l'empreinte attendue. Au retour, il est sur le disque : une coupure
     /// de courant ne le perd pas, et l'ancien objet de même clé reste entier jusqu'au renommage.
     pub fn commit(mut self, expected: &[u8; 32]) -> Result<Card, StoreError> {
@@ -359,38 +383,40 @@ impl Writer {
             return Err(StoreError::Digest);
         }
         let locks = self.locks.clone();
-        let alone = lock_of(&locks, &self.target);
-        let old = kept(&self.target, self.keep > 0)?;
-        let now = epoch();
-        let mut card = Card {
+        let new = Card {
             key: std::mem::take(&mut self.key),
             size: self.size,
             sha256: hex(&sha),
             md5: hex(&std::mem::take(&mut self.md5).finalize()),
             content_type: std::mem::take(&mut self.content_type),
-            modified: now,
-            keep_until: (self.keep > 0).then(|| now + self.keep),
+            modified: 0,
+            keep_until: None,
         };
-        if let Some(old) = old {
-            // Le même dépôt, renvoyé par un client qui n'a pas reçu la réponse : il réussit et ne change rien.
-            card = Card { modified: old.modified, keep_until: old.keep_until, ..card };
-            if card != old {
+        // La fiche dépend de l'objet en place, et l'écrire peut être long : le verrou n'est pris qu'ensuite. Si l'objet
+        // gardé a changé entre-temps, on recommence ; au second tour, il ne peut plus que rester ou échoir.
+        let card = loop {
+            let old = kept(&self.target, self.keep > 0)?;
+            let now = epoch();
+            let card = match &old {
+                // Le même dépôt, renvoyé par un client qui n'a pas reçu la réponse : il réussit et garde l'échéance.
+                Some(old) => Card { modified: old.modified, keep_until: old.keep_until, ..new.clone() },
+                None => Card { modified: now, keep_until: (self.keep > 0).then(|| now + self.keep), ..new.clone() },
+            };
+            if old.as_ref().is_some_and(|old| *old != card) {
                 return Err(StoreError::Kept);
             }
-        }
-        let json = serde_json::to_vec(&card).map_err(io::Error::from)?;
-        let mut tail = Sha256::digest(&json).to_vec();
-        tail.extend((json.len() as u32).to_be_bytes());
-        tail.extend(MAGIC);
-        self.file.write_all(&json)?;
-        self.file.write_all(&tail)?;
-        self.file.sync_all()?;
-        let tmp = self.tmp.take().expect("dépôt rangé une seule fois");
-        if let Err(e) = fs::rename(&tmp, &self.target) {
-            self.tmp = Some(tmp);
-            return Err(e.into());
-        }
-        drop(alone);
+            self.describe(&card)?;
+            let _alone = lock_of(&locks, &self.target);
+            if kept(&self.target, self.keep > 0)? != old {
+                continue;
+            }
+            let tmp = self.tmp.take().expect("dépôt rangé une seule fois");
+            if let Err(e) = fs::rename(&tmp, &self.target) {
+                self.tmp = Some(tmp);
+                return Err(e.into());
+            }
+            break card;
+        };
         sync_dir(self.target.parent().expect("chemin d'objet"))?;
         Ok(card)
     }
@@ -727,6 +753,36 @@ mod tests {
         assert!(matches!(try_put(&store, "k", b"y"), Err(StoreError::Damaged(_))));
         // Sans la garde, il se supprime comme avant.
         assert!(store.keep_days(0).delete("k").unwrap());
+    }
+
+    #[test]
+    fn un_objet_illisible_se_remplace_et_se_supprime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for body in [b"court".to_vec(), vec![7; 2 * SMALL as usize]] {
+            put(&store, "k", &body);
+            fs::write(store.path("k"), b"x").unwrap();
+            assert!(store.delete("k").unwrap());
+            put(&store, "k", &body);
+            fs::write(store.path("k"), b"x").unwrap();
+            put(&store, "k", &body);
+            assert_eq!(get(&store, "k"), body);
+        }
+        for (code, own) in [(5, true), (13, true), (24, false), (23, false), (12, false)] {
+            assert_eq!(unreadable(&io::Error::from_raw_os_error(code).into()), own, "{code}");
+        }
+    }
+
+    #[test]
+    fn un_depot_abime_mais_garde_se_repare_sans_changer_d_echeance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().keep_days(1);
+        let first = put(&store, "k", b"preuve");
+        let file = OpenOptions::new().write(true).open(store.path("k")).unwrap();
+        file.write_all_at(b"X", 0).unwrap();
+        assert!(store.read("k").unwrap().unwrap().check().is_err());
+        assert_eq!(try_put(&store, "k", b"preuve").unwrap(), first);
+        assert_eq!(get(&store, "k"), b"preuve");
     }
 
     #[test]

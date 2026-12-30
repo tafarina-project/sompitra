@@ -164,18 +164,19 @@ statut, durées, connexions, transferts en cours, place libre. Il ne contient au
 signature** : garder cette adresse sur un réseau interne.
 
 Avec `SOMPITRA_CHECK_HOURS`, le service relit tous les objets au démarrage puis à intervalle régulier, à 20 Mo par
-seconde au plus. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
+seconde en moyenne. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
 À surveiller : `sompitra_objects_damaged` au-dessus de zéro, `sompitra_disk_free_bytes` qui baisse, et les réponses
-`5xx` de `sompitra_requests_total`.
+`5xx` de `sompitra_requests_total`. Surveiller aussi l'âge de `sompitra_check_end_time_seconds` : une relecture
+interrompue, dite au journal, ne le met pas à jour.
 
 ## Garder des sauvegardes intactes
 
 Avec `SOMPITRA_KEEP_DAYS=30`, un objet déposé ne peut être ni supprimé ni remplacé pendant trente jours : la demande
 reçoit `AccessDenied`. Un programme malveillant qui a volé la clé ne peut donc pas effacer les sauvegardes. Renvoyer
-le même contenu réussit, sans repousser l'échéance.
+le même contenu, avec le même `Content-Type`, réussit sans repousser l'échéance.
 
 L'échéance est écrite avec l'objet : changer ou retirer le réglage ne libère pas ce qui est déjà gardé, et n'allonge
-rien. Les objets déposés avant le réglage ne sont pas gardés.
+rien. Les objets déposés avant le réglage ne sont pas gardés. `sompitra import` lit aussi le réglage : le lui donner.
 
 - **Un Sompitra réservé aux sauvegardes** : ne pas l'employer pour les fichiers d'une application qui doit pouvoir
   les supprimer, par exemple à la demande d'une personne.
@@ -184,6 +185,7 @@ rien. Les objets déposés avant le réglage ne sont pas gardés.
 - **Ce que la garde n'empêche pas** : root ou le compte du service peuvent effacer les fichiers, et avancer l'horloge
   de la machine libère les objets. Mettre ce Sompitra sur une autre machine que celle qu'il protège.
 - L'échéance passée, l'objet reste : c'est à l'application de le supprimer.
+- Tant que le réglage est en service, un objet abîmé dont l'échéance est illisible ne peut pas être supprimé.
 
 ## Garder une copie de secours sur un second serveur
 
