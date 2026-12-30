@@ -292,7 +292,8 @@ impl App {
         }
         let key = key.to_owned();
         match *req.method() {
-            Method::PUT => self.put(key, body_hash, req).await,
+            // Seul un dépôt a un corps : lui seul doit en annoncer l'empreinte. Le SDK Java ne la donne pas ailleurs.
+            Method::PUT => self.put(key, body_hash.ok_or(AuthError::BodyHash)?, req).await,
             Method::GET => self.get(key, Some(work)).await,
             Method::HEAD => self.get(key, None).await,
             Method::DELETE => self.delete(key).await,
