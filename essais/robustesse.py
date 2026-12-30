@@ -74,12 +74,18 @@ def hostile(dossier):
     statuts = [demander(m, "/tafarina/sans", **sans)[0] for m in ("HEAD", "DELETE", "HEAD")]
     attendre("en-têtes et suppression sans empreinte", statuts == [200, 204, 404], statuts)
     for nom, valeur in (("If-None-Match", "*"), ("x-amz-copy-source", "/a/b"), ("x-amz-meta-a", "b"), ("Content-Encoding", "gzip"),
-                        ("Content-Disposition", "attachment"), ("Content-Language", "fr"), ("Cache-Control", "no-store"), ("Expires", "0")):
+                        ("Content-Disposition", "attachment"), ("Content-Language", "fr"), ("Cache-Control", "no-store"), ("Expires", "0"),
+                        ("x-amz-write-offset-bytes", "6"), ("x-amz-inconnu", "x")):
         s, _ = demander("PUT", "/tafarina/k", b"x", {nom: valeur})
-        attendre(f"dépôt : en-tête {nom} refusé", s in (400, 501), s)
+        attendre(f"dépôt : en-tête {nom} refusé", s == 501, s)
+    s, _ = demander("PUT", "/tafarina/k", b"preuve", {"x-amz-storage-class": "STANDARD"})
+    attendre("dépôt : en-tête sans effet accepté", s == 200, s)
     for methode in ("GET", "HEAD", "PUT", "DELETE"):
         s, _ = demander(methode, "/tafarina/k", b"x", {"If-Match": '"faux"'})
         attendre(f"{methode} : condition If-Match refusée", s == 501, s)
+    for methode in ("GET", "HEAD"):
+        s, _ = demander(methode, "/tafarina/k", entetes={"Range": "bytes=0-1"})
+        attendre(f"{methode} : lecture partielle refusée", s == 501, s)
     lu = demander("GET", "/tafarina/k", entetes={"If-None-Match": '"faux"'})
     attendre("lecture : If-None-Match ignoré, objet intact", lu == (200, b"preuve"), lu)
     for chemin in ("/tafarina/../../etc/passwd", "/tafarina/%2e%2e%2f%2e%2e%2fetc/passwd", "/tafarina/%00", "/", "//", "/tafarina/%ff"):
