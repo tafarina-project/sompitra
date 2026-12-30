@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sompitra::config::{self, Config};
 use sompitra::journal;
-use sompitra::server::{App, MAX_CONNECTIONS, listen, serve};
+use sompitra::server::{App, MAX_CONNECTIONS, check_regularly, listen, serve, serve_report};
 use sompitra::store::{Reader, Store, export_path};
 
 const USAGE: &str = "sompitra                    démarre le service
@@ -44,6 +44,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let config = Config::read(&config::env)?;
     let store = Store::open(&config.data).map_err(|e| format!("dossier {} : {e}", config.data.display()))?;
+    let store = store.keep_days(config.keep_days);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         // Un fil par connexion au plus, et de quoi répondre au contrôle de santé.
@@ -64,7 +65,15 @@ fn run() -> Result<(), String> {
             config.region,
             config.listen
         ));
-        serve(listener, Arc::new(App::new(config, store)), async move {
+        let report = config.report;
+        let app = Arc::new(App::new(config, store));
+        if let Some(address) = report {
+            let listener = listen(address).map_err(|e| format!("rapport sur {address} : {e}"))?;
+            journal::line(format!("rapport sur http://{address}/metrics"));
+            tokio::spawn(serve_report(listener, app.clone()));
+        }
+        check_regularly(app.clone());
+        serve(listener, app, async move {
             tokio::select! { _ = term.recv() => (), _ = int.recv() => () }
         })
         .await;
@@ -118,7 +127,8 @@ fn export(root: &Path) -> Result<(), String> {
 /// Pour reprendre les fichiers d'un autre stockage. Un objet de même clé est remplacé.
 fn import(root: &Path) -> Result<(), String> {
     let dir = config::data(&config::env);
-    let store = Store::open(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?;
+    let days = config::keep_days(&config::env)?;
+    let store = Store::open(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?.keep_days(days);
     let (mut count, mut bytes) = (0u64, 0u64);
     store
         .import(root, |card| {

@@ -65,7 +65,7 @@ des clients](#brancher-une-application).
 export CLE_SECRETE="$(openssl rand -hex 32)"    # à garder : l'application en a besoin
 docker run -d --name sompitra --read-only --cap-drop ALL -v objets:/data -p 127.0.0.1:3900:3900 \
   -e SOMPITRA_BUCKET=fichiers -e SOMPITRA_ACCESS_KEY=mon-application -e SOMPITRA_SECRET_KEY="$CLE_SECRETE" \
-  ghcr.io/tafarina-project/sompitra:v0.1.1
+  ghcr.io/tafarina-project/sompitra:v0.1.2
 ```
 
 Puis, en Python avec boto3 :
@@ -114,7 +114,7 @@ taille maximale d'un objet : `multipart_threshold` pour `upload_file` de boto3 (
 `Upload` en JavaScript et `PartSize` pour `manager.Uploader` en Go (5 Mo). Le même réglage de boto3 vaut pour
 `download_file`, qui lit sinon les gros fichiers par morceaux.
 
-> **Avec la v0.1.1, ne pas lire par morceaux** : elle rend l'objet entier à chaque morceau, et `download_file` de
+> **Avec la v0.1.0 et la v0.1.1, ne pas lire par morceaux** : elles rendent l'objet entier à chaque morceau, et `download_file` de
 > boto3 écrit alors, sans erreur, un fichier faux dès 8 Mo. Relever `multipart_threshold`, ou prendre `get_object`.
 
 Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreur `NotImplemented`.
@@ -130,6 +130,9 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `SOMPITRA_MAX_OBJECT_MB` | `100` | Taille maximale d'un objet |
 | `SOMPITRA_DATA` | `/data` | Dossier des objets |
 | `SOMPITRA_LISTEN` | `0.0.0.0:3900` | Adresse d'écoute |
+| `SOMPITRA_REPORT_LISTEN` | aucune | Adresse du [rapport](#surveiller), par exemple `0.0.0.0:9100` |
+| `SOMPITRA_CHECK_HOURS` | `0` | Heures entre deux relectures de tous les objets ; `0` : jamais, `168` : chaque semaine |
+| `SOMPITRA_KEEP_DAYS` | `0` | Jours de [garde](#garder-des-sauvegardes-intactes) des objets déposés, 36500 au plus ; 0 : aucune |
 
 | Commande | Effet |
 |---|---|
@@ -144,15 +147,45 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 comme `a` quand `a/b` existe aussi, est signalé et non exporté. Pour déplacer ou sauvegarder, copier plutôt le dossier.
 
 **Limites** : 512 connexions, dont 192 dépôts ou grandes lectures à la fois. Au-delà, une demande attend 30 secondes
-au plus, puis reçoit `SlowDown` ; les petites lectures, `HEAD` et les suppressions passent quand même. Un client qui n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne
-l'est pas.
+au plus, puis reçoit `SlowDown` ; les petites lectures, `HEAD` et les suppressions passent quand même. Un client qui
+n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne l'est pas.
 
 **En cas d'erreur 500 ou de connexion coupée pendant un dépôt**, l'ancien objet ou le nouveau peut être en place, jamais
 un mélange des deux : renvoyer le dépôt.
 
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
-absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
-du service (10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
+absent, et `sompitra verify` contrôle la copie. Depuis la 0.1.2, seuls le compte du service
+(10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
+
+## Surveiller
+
+Avec `SOMPITRA_REPORT_LISTEN`, `GET /metrics` rend un rapport au format de Prometheus : requêtes par méthode et par
+statut, durées, connexions, transferts en cours, place libre. Il ne contient aucune clé, mais **il est servi sans
+signature** : garder cette adresse sur un réseau interne.
+
+Avec `SOMPITRA_CHECK_HOURS`, le service relit tous les objets au démarrage puis à intervalle régulier, à 20 Mo par
+seconde en moyenne. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
+À surveiller : `sompitra_objects_damaged` au-dessus de zéro, `sompitra_disk_free_bytes` qui baisse, et les réponses
+`5xx` de `sompitra_requests_total`. Surveiller aussi l'âge de `sompitra_check_end_time_seconds` : une relecture
+interrompue, dite au journal, ne le met pas à jour.
+
+## Garder des sauvegardes intactes
+
+Avec `SOMPITRA_KEEP_DAYS=30`, un objet déposé ne peut être ni supprimé ni remplacé pendant trente jours : la demande
+reçoit `AccessDenied`. Un programme malveillant qui a volé la clé ne peut donc pas effacer les sauvegardes. Renvoyer
+le même contenu, avec le même `Content-Type`, réussit sans repousser l'échéance.
+
+L'échéance est écrite avec l'objet : changer ou retirer le réglage ne libère pas ce qui est déjà gardé, sauf un
+objet que le disque ne sait plus relire, et n'allonge rien. Les objets déposés avant le réglage ne sont pas gardés. `sompitra import` lit aussi le réglage : le lui donner.
+
+- **Un Sompitra réservé aux sauvegardes** : ne pas l'employer pour les fichiers d'une application qui doit pouvoir
+  les supprimer, par exemple à la demande d'une personne.
+- **Un nom nouveau à chaque sauvegarde**, avec la date : le même nom serait refusé.
+- **Prévoir le disque** : rien ne se libère avant l'échéance, pas même ce qu'un voleur de clé aurait déposé.
+- **Ce que la garde n'empêche pas** : root ou le compte du service peuvent effacer les fichiers, et avancer l'horloge
+  de la machine libère les objets. Mettre ce Sompitra sur une autre machine que celle qu'il protège.
+- L'échéance passée, l'objet reste : c'est à l'application de le supprimer.
+- Tant que le réglage est en service, un objet abîmé dont l'échéance est illisible ne peut pas être supprimé.
 
 ## Garder une copie de secours sur un second serveur
 
@@ -188,13 +221,13 @@ service. Le dossier doit être lisible par l'utilisateur 10001.
 
 ```bash
 docker run --rm -v objets:/data -v "$PWD/reprise":/reprise:ro \
-  ghcr.io/tafarina-project/sompitra:v0.1.1 import /reprise
+  ghcr.io/tafarina-project/sompitra:v0.1.2 import /reprise
 ```
 
 ## Vérifier, construire et éprouver
 
 ```bash
-gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.1 --repo tafarina-project/sompitra
+gh attestation verify oci://ghcr.io/tafarina-project/sompitra:v0.1.2 --repo tafarina-project/sompitra
 ```
 
 ```bash
@@ -207,7 +240,7 @@ docker run --rm -v "$PWD/target/release/sompitra:/sompitra:ro" sompitra-coupure 
 dotnet run --project essais/sdk-dotnet -- http://127.0.0.1:3900 <clé d'accès> <clé secrète>
 ```
 
-Les choix et leurs raisons : [ADR-0001](docs/decisions/adr-0001-un-moteur-s3-reduit-au-besoin.md).
+Les choix et leurs raisons : [docs/decisions](docs/decisions).
 
 Signaler une faille : [SECURITY.md](SECURITY.md), jamais dans une issue publique.
 

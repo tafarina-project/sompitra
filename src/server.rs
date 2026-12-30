@@ -23,6 +23,7 @@ use tokio::time::{Sleep, sleep, timeout};
 
 use crate::config::Config;
 use crate::journal;
+use crate::report::{Now, Report};
 use crate::seats::{Seat, Seats, Work};
 use crate::sigv4::{AuthError, Verifier, percent_decode};
 use crate::store::{Card, MAX_KEY, Store, StoreError};
@@ -44,6 +45,8 @@ const SEND_BUFFER: u32 = 256 * 1024;
 const IDLE: Duration = Duration::from_secs(30);
 /// Durée de validité d'un contrôle de santé : il écrit sur le disque, et n'importe qui peut le demander.
 const HEALTH_TTL: Duration = Duration::from_secs(1);
+/// Durée maximale d'une demande de rapport.
+const REPORT_TIME: Duration = Duration::from_secs(5);
 /// Longueur du chemin gardée au journal.
 const MAX_LOGGED_PATH: usize = 512;
 /// Délai laissé aux transferts en cours à l'arrêt du service.
@@ -55,6 +58,8 @@ pub struct App {
     transfers: Arc<Semaphore>,
     checks: Arc<Semaphore>,
     quick: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
+    report: Report,
     requests: AtomicU64,
     /// Dernier contrôle de santé. Le verrou n'en laisse courir qu'un à la fois.
     health: Mutex<Option<(Instant, bool)>>,
@@ -192,6 +197,13 @@ impl From<AuthError> for Failure {
 
 impl From<StoreError> for Failure {
     fn from(e: StoreError) -> Self {
+        if matches!(e, StoreError::Kept) {
+            return Self(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Objet gardé : ni suppression ni remplacement avant son échéance.",
+            );
+        }
         if matches!(e, StoreError::Digest) {
             return Self(
                 StatusCode::BAD_REQUEST,
@@ -215,6 +227,8 @@ impl App {
             transfers: Arc::new(Semaphore::new(MAX_TRANSFERS)),
             checks: Arc::new(Semaphore::new(MAX_CHECKS)),
             quick: Arc::new(Semaphore::new(MAX_QUICK)),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            report: Report::default(),
             requests: AtomicU64::new(1),
             health: Mutex::new(None),
         }
@@ -240,7 +254,9 @@ impl App {
         // Coupé : n'importe qui peut demander un chemin de 64 Ko, et remplir ainsi le journal.
         let shown = &path.as_bytes()[..path.len().min(MAX_LOGGED_PATH)];
         let cut = if shown.len() < path.len() { "…" } else { "" };
-        let (status, ms) = (reply.status().as_u16(), started.elapsed().as_millis());
+        let (status, took) = (reply.status().as_u16(), started.elapsed());
+        self.report.request(method.as_str(), status, took);
+        let ms = took.as_millis();
         journal::line(format!("{id} {method} {}{cut} {status} {ms} ms", shown.escape_ascii()));
         if let Ok(id) = HeaderValue::from_str(&id) {
             reply.headers_mut().insert("x-amz-request-id", id);
@@ -271,6 +287,19 @@ impl App {
             if ok { (StatusCode::OK, "ok\n") } else { (StatusCode::SERVICE_UNAVAILABLE, "stockage indisponible\n") };
         let mut r = Response::new(Either::Left(Full::from(text)));
         *r.status_mut() = status;
+        r
+    }
+
+    async fn report(self: &Arc<Self>) -> Reply {
+        let app = self.clone();
+        let disk = tokio::task::spawn_blocking(move || app.store.disk().ok()).await.ok().flatten();
+        let text = self.report.text(&Now {
+            connections: MAX_CONNECTIONS - self.connections.available_permits(),
+            transfers: MAX_TRANSFERS - self.transfers.available_permits(),
+            disk,
+        });
+        let mut r = Response::new(Either::Left(Full::from(text)));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"));
         r
     }
 
@@ -467,7 +496,7 @@ impl App {
     /// Supprimer un objet absent réussit, comme dans S3.
     async fn delete(self: &Arc<Self>, key: String) -> Result<Reply, Failure> {
         let app = self.clone();
-        self.quick(move || Ok(app.store.delete(&key)?)).await?;
+        self.quick(move || app.store.delete(&key)).await?;
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
@@ -548,9 +577,50 @@ fn etag(card: &Card) -> Result<HeaderValue, Failure> {
     HeaderValue::from_str(&format!("\"{}\"", card.md5)).map_err(|_| Failure::INTERNAL)
 }
 
+/// Sert le rapport, sans signature, à qui atteint cette adresse. Peu de connexions, et brèves : personne ne
+/// peut s'en servir pour gêner le service.
+pub async fn serve_report(listener: TcpListener, app: Arc<App>) {
+    let places = Arc::new(Semaphore::new(4));
+    loop {
+        let Ok(place) = places.clone().acquire_owned().await else { return };
+        let Ok((stream, _)) = listener.accept().await else {
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _place = place;
+            let service = service_fn(move |req: Request<Incoming>| {
+                let app = app.clone();
+                async move {
+                    let known = req.uri().path() == "/metrics" && matches!(*req.method(), Method::GET | Method::HEAD);
+                    let mut reply = if known { app.report().await } else { empty(StatusCode::NOT_FOUND) };
+                    reply.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    Ok::<_, Infallible>(reply)
+                }
+            });
+            let connection = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+            let _ = timeout(REPORT_TIME, connection).await;
+        });
+    }
+}
+
+/// Relit tous les objets à intervalle régulier, dans un fil à part.
+pub fn check_regularly(app: Arc<App>) {
+    let hours = app.config.check_hours;
+    if hours > 0 {
+        std::thread::spawn(move || {
+            loop {
+                app.report.check(&app.store);
+                std::thread::sleep(Duration::from_secs(hours * 3600));
+            }
+        });
+    }
+}
+
 /// Sert jusqu'à ce que `stop` se termine, puis laisse finir les requêtes en cours.
 pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Output = ()>) {
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let connections = app.connections.clone();
     let seats = Seats::default();
     let (closing, _) = watch::channel(false);
     let mut stop = std::pin::pin!(stop);

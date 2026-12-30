@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::Md5;
@@ -40,6 +41,10 @@ pub struct Card {
     pub content_type: String,
     /// Secondes depuis 1970.
     pub modified: u64,
+    /// Échéance, en secondes depuis 1970, avant laquelle l'objet ne peut être ni supprimé ni remplacé. Écrite
+    /// avec l'objet : changer ou perdre le réglage ne libère pas ce qui est déjà gardé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_until: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -50,6 +55,8 @@ pub enum StoreError {
     Md5,
     /// Le fichier de l'objet est abîmé.
     Damaged(String),
+    /// L'objet est gardé jusqu'à son échéance.
+    Kept,
     Io(io::Error),
 }
 
@@ -64,15 +71,23 @@ impl std::fmt::Display for StoreError {
         match self {
             Self::Digest | Self::Md5 => write!(f, "contenu différent de l'empreinte annoncée"),
             Self::Damaged(why) => write!(f, "objet abîmé : {why}"),
+            Self::Kept => write!(f, "objet gardé jusqu'à son échéance"),
             Self::Io(e) => write!(f, "disque : {e}"),
         }
     }
 }
 
+/// Un verrou par dossier d'objets : entre le contrôle de l'échéance et le renommage ou la suppression, personne
+/// d'autre ne change un objet de ce dossier.
+type Locks = Arc<[Mutex<()>; 256]>;
+
 pub struct Store {
     objects: PathBuf,
     tmp: PathBuf,
     next: AtomicU64,
+    locks: Locks,
+    /// Secondes de garde des nouveaux objets.
+    keep: u64,
     /// Garde le verrou du dossier tant que le service tourne.
     _lock: Option<File>,
 }
@@ -99,6 +114,44 @@ fn close_to_others(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn new_locks() -> Locks {
+    Arc::new(std::array::from_fn(|_| Mutex::new(())))
+}
+
+fn lock_of<'a>(locks: &'a Locks, path: &Path) -> MutexGuard<'a, ()> {
+    let shard = path.parent().and_then(Path::file_name).and_then(|n| u8::from_str_radix(n.to_str()?, 16).ok());
+    locks[usize::from(shard.expect("dossier d'objets"))].lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// La fiche de l'objet rangé là, s'il est encore gardé. Un objet illisible n'empêche pas de le remplacer ni de le
+/// supprimer, sauf si la garde est en service : dans le doute, il reste alors en place.
+fn kept(path: &Path, keeping: bool) -> Result<Option<Card>, StoreError> {
+    match File::open(path).map_err(StoreError::from).and_then(Reader::new) {
+        Ok(r) => Ok(Some(r.card).filter(|c| c.keep_until.is_some_and(|end| end > epoch()))),
+        Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if !keeping && unreadable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Le défaut vient de l'objet lui-même. Une erreur passagère, comme trop de fichiers ouverts, n'en est pas un : la
+/// prendre pour tel ferait effacer un objet gardé.
+fn unreadable(e: &StoreError) -> bool {
+    const EIO: i32 = 5;
+    const EACCES: i32 = 13;
+    const EBADMSG: i32 = 74;
+    const EUCLEAN: i32 = 117;
+    match e {
+        StoreError::Damaged(_) => true,
+        StoreError::Io(e) => matches!(e.raw_os_error(), Some(EIO | EACCES | EBADMSG | EUCLEAN)),
+        _ => false,
+    }
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -106,7 +159,14 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 impl Store {
     /// Ouvre le dossier pour y écrire : un seul service à la fois. Efface les dépôts interrompus.
     pub fn open(root: &Path) -> io::Result<Self> {
-        let store = Self { objects: root.join("objects"), tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None };
+        let store = Self {
+            objects: root.join("objects"),
+            tmp: root.join("tmp"),
+            next: AtomicU64::new(0),
+            locks: new_locks(),
+            keep: 0,
+            _lock: None,
+        };
         private_dir(&store.tmp)?;
         private_dir(&store.objects)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(root.join("lock"))?;
@@ -132,12 +192,24 @@ impl Store {
     pub fn open_read_only(root: &Path) -> io::Result<Self> {
         let objects = root.join("objects");
         fs::read_dir(&objects)?;
-        Ok(Self { objects, tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None })
+        Ok(Self { objects, tmp: root.join("tmp"), next: AtomicU64::new(0), locks: new_locks(), keep: 0, _lock: None })
+    }
+
+    /// Garde les nouveaux objets ce nombre de jours.
+    pub fn keep_days(mut self, days: u64) -> Self {
+        self.keep = days * 86_400;
+        self
     }
 
     fn path(&self, key: &str) -> PathBuf {
         let name = hex(&Sha256::digest(key.as_bytes()));
         self.objects.join(&name[..2]).join(&name[2..])
+    }
+
+    /// Octets libres pour ce compte, et taille du disque.
+    pub fn disk(&self) -> io::Result<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.objects)?;
+        Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
     }
 
     /// Le dossier accepte-t-il une écriture ? Pour le contrôle de santé.
@@ -158,6 +230,8 @@ impl Store {
         Ok(Writer {
             file,
             tmp: Some(tmp),
+            locks: self.locks.clone(),
+            keep: self.keep,
             target: self.path(key),
             key: key.to_owned(),
             content_type: content_type.to_owned(),
@@ -181,13 +255,18 @@ impl Store {
     }
 
     /// Supprime l'objet. Faux s'il n'existait pas.
-    pub fn delete(&self, key: &str) -> io::Result<bool> {
+    pub fn delete(&self, key: &str) -> Result<bool, StoreError> {
         let path = self.path(key);
+        let alone = lock_of(&self.locks, &path);
+        if kept(&path, self.keep > 0)?.is_some() {
+            return Err(StoreError::Kept);
+        }
         let existed = match fs::remove_file(&path) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
+        drop(alone);
         // Même absent : une demande précédente a pu l'effacer sans que le disque l'ait encore retenu.
         sync_dir(path.parent().expect("chemin d'objet"))?;
         Ok(existed)
@@ -259,6 +338,8 @@ impl Store {
 pub struct Writer {
     file: File,
     tmp: Option<PathBuf>,
+    locks: Locks,
+    keep: u64,
     target: PathBuf,
     key: String,
     content_type: String,
@@ -281,6 +362,19 @@ impl Writer {
         self.md5.clone().finalize().into()
     }
 
+    /// Écrit la fiche après le contenu, à la place de la précédente s'il y en a une, et attend le disque.
+    fn describe(&mut self, card: &Card) -> io::Result<()> {
+        let json = serde_json::to_vec(card)?;
+        let mut tail = Sha256::digest(&json).to_vec();
+        tail.extend((json.len() as u32).to_be_bytes());
+        tail.extend(MAGIC);
+        self.file.set_len(self.size)?;
+        self.file.seek(SeekFrom::Start(self.size))?;
+        self.file.write_all(&json)?;
+        self.file.write_all(&tail)?;
+        self.file.sync_all()
+    }
+
     /// Range l'objet si son contenu a l'empreinte attendue. Au retour, il est sur le disque : une coupure
     /// de courant ne le perd pas, et l'ancien objet de même clé reste entier jusqu'au renommage.
     pub fn commit(mut self, expected: &[u8; 32]) -> Result<Card, StoreError> {
@@ -288,26 +382,41 @@ impl Writer {
         if sha.as_slice() != expected {
             return Err(StoreError::Digest);
         }
-        let card = Card {
+        let locks = self.locks.clone();
+        let new = Card {
             key: std::mem::take(&mut self.key),
             size: self.size,
             sha256: hex(&sha),
             md5: hex(&std::mem::take(&mut self.md5).finalize()),
             content_type: std::mem::take(&mut self.content_type),
-            modified: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            modified: 0,
+            keep_until: None,
         };
-        let json = serde_json::to_vec(&card).map_err(io::Error::from)?;
-        let mut tail = Sha256::digest(&json).to_vec();
-        tail.extend((json.len() as u32).to_be_bytes());
-        tail.extend(MAGIC);
-        self.file.write_all(&json)?;
-        self.file.write_all(&tail)?;
-        self.file.sync_all()?;
-        let tmp = self.tmp.take().expect("dépôt rangé une seule fois");
-        if let Err(e) = fs::rename(&tmp, &self.target) {
-            self.tmp = Some(tmp);
-            return Err(e.into());
-        }
+        // La fiche dépend de l'objet en place, et l'écrire peut être long : le verrou n'est pris qu'ensuite. Si l'objet
+        // gardé a changé entre-temps, on recommence ; au second tour, il ne peut plus que rester ou échoir.
+        let card = loop {
+            let old = kept(&self.target, self.keep > 0)?;
+            let now = epoch();
+            let card = match &old {
+                // Le même dépôt, renvoyé par un client qui n'a pas reçu la réponse : il réussit et garde l'échéance.
+                Some(old) => Card { modified: old.modified, keep_until: old.keep_until, ..new.clone() },
+                None => Card { modified: now, keep_until: (self.keep > 0).then(|| now + self.keep), ..new.clone() },
+            };
+            if old.as_ref().is_some_and(|old| *old != card) {
+                return Err(StoreError::Kept);
+            }
+            self.describe(&card)?;
+            let _alone = lock_of(&locks, &self.target);
+            if kept(&self.target, self.keep > 0)? != old {
+                continue;
+            }
+            let tmp = self.tmp.take().expect("dépôt rangé une seule fois");
+            if let Err(e) = fs::rename(&tmp, &self.target) {
+                self.tmp = Some(tmp);
+                return Err(e.into());
+            }
+            break card;
+        };
         sync_dir(self.target.parent().expect("chemin d'objet"))?;
         Ok(card)
     }
@@ -592,6 +701,113 @@ mod tests {
         assert!(store.import(files.path(), |_| ()).is_err());
         assert!(store.read("lien").unwrap().is_none());
         assert_eq!(tmp_files(dir.path()), 0);
+    }
+
+    fn try_put(store: &Store, key: &str, body: &[u8]) -> Result<Card, StoreError> {
+        let mut w = store.writer(key, "text/plain").unwrap();
+        w.write(body).unwrap();
+        w.commit(&Sha256::digest(body).into())
+    }
+
+    #[test]
+    fn un_objet_garde_reste_meme_sans_le_reglage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "avant", b"libre");
+        let store = store.keep_days(1);
+        let first = put(&store, "k", b"preuve");
+        for store in [store, Store::open(dir.path()).unwrap_or_else(|_| Store::open_read_only(dir.path()).unwrap())] {
+            assert!(matches!(store.delete("k"), Err(StoreError::Kept)));
+            assert!(matches!(try_put(&store, "k", b"autre"), Err(StoreError::Kept)));
+            // Renvoyer le même contenu réussit, sans repousser l'échéance.
+            assert_eq!(try_put(&store, "k", b"preuve").unwrap(), first);
+            assert_eq!(get(&store, "k"), b"preuve");
+        }
+        assert_eq!(tmp_files(dir.path()), 0);
+        // Un objet déposé avant n'est pas gardé.
+        assert!(Store::open(dir.path()).unwrap().keep_days(1).delete("avant").unwrap());
+    }
+
+    #[test]
+    fn un_objet_se_libere_a_son_echeance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.keep = 2;
+        put(&store, "a", b"1");
+        put(&store, "b", b"1");
+        assert!(store.delete("a").is_err());
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        assert!(store.delete("a").unwrap());
+        assert_eq!(get(&store, "b"), b"1");
+        put(&store, "b", b"2");
+        assert_eq!(get(&store, "b"), b"2");
+    }
+
+    #[test]
+    fn dans_le_doute_un_objet_abime_reste() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().keep_days(1);
+        put(&store, "k", b"x");
+        fs::write(store.path("k"), b"illisible, et assez long pour porter une fin de fichier").unwrap();
+        assert!(matches!(store.delete("k"), Err(StoreError::Damaged(_))));
+        assert!(matches!(try_put(&store, "k", b"y"), Err(StoreError::Damaged(_))));
+        // Sans la garde, il se supprime comme avant.
+        assert!(store.keep_days(0).delete("k").unwrap());
+    }
+
+    #[test]
+    fn un_objet_illisible_se_remplace_et_se_supprime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for body in [b"court".to_vec(), vec![7; 2 * SMALL as usize]] {
+            put(&store, "k", &body);
+            fs::write(store.path("k"), b"x").unwrap();
+            assert!(store.delete("k").unwrap());
+            put(&store, "k", &body);
+            fs::write(store.path("k"), b"x").unwrap();
+            put(&store, "k", &body);
+            assert_eq!(get(&store, "k"), body);
+        }
+        for (code, own) in [(5, true), (13, true), (24, false), (23, false), (12, false)] {
+            assert_eq!(unreadable(&io::Error::from_raw_os_error(code).into()), own, "{code}");
+        }
+    }
+
+    #[test]
+    fn un_depot_abime_mais_garde_se_repare_sans_changer_d_echeance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().keep_days(1);
+        let first = put(&store, "k", b"preuve");
+        let file = OpenOptions::new().write(true).open(store.path("k")).unwrap();
+        file.write_all_at(b"X", 0).unwrap();
+        assert!(store.read("k").unwrap().unwrap().check().is_err());
+        assert_eq!(try_put(&store, "k", b"preuve").unwrap(), first);
+        assert_eq!(get(&store, "k"), b"preuve");
+    }
+
+    #[test]
+    fn un_seul_de_plusieurs_depots_simultanes_est_garde() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().keep_days(1);
+        for round in 0..20 {
+            let key = format!("k{round}");
+            let won: Vec<u8> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8u8)
+                    .map(|i| {
+                        (
+                            i,
+                            s.spawn({
+                                let (store, key) = (&store, &key);
+                                move || try_put(store, key, &[i]).is_ok()
+                            }),
+                        )
+                    })
+                    .collect();
+                all.into_iter().filter_map(|(i, t)| t.join().unwrap().then_some(i)).collect()
+            });
+            assert_eq!(won.len(), 1);
+            assert_eq!(get(&store, &key), won);
+        }
     }
 
     #[test]

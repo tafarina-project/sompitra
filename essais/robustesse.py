@@ -133,6 +133,39 @@ def hostile(dossier):
     attendre("arrêt propre", p.wait(10) == 0)
 
 
+def rapport(dossier):
+    """Le rapport est fermé par défaut, à part du service, et voit un objet abîmé sans qu'on le demande."""
+    def lire(port, chemin="/metrics"):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", chemin)
+        r = c.getresponse()
+        return r.status, r.read().decode()
+
+    p, _ = lancer(dossier)
+    demander("PUT", "/tafarina/a", b"intact")
+    demander("PUT", "/tafarina/b", b"bientot abime")
+    attendre("rapport : absent du port des objets", lire(PORT)[0] == 403)
+    p.terminate()
+    p.wait(10)
+    victime = max(pathlib.Path(dossier, "objects").glob("*/*"), key=lambda f: f.stat().st_size)
+    victime.write_bytes(b"X" + victime.read_bytes()[1:])
+    p, _ = lancer(dossier, SOMPITRA_REPORT_LISTEN=f"127.0.0.1:{PORT + 1}", SOMPITRA_CHECK_HOURS="1", erreurs=subprocess.DEVNULL)
+    demander("GET", "/tafarina/a")
+    muettes = [socket.create_connection(("127.0.0.1", PORT + 1)) for _ in range(20)]
+    attendre("rapport assailli : le service répond", demander("GET", "/tafarina/a")[0] == 200)
+    for m in muettes:
+        m.close()
+    time.sleep(0.5)
+    statut, texte = lire(PORT + 1)
+    attendre("rapport : servi", statut == 200, statut)
+    for ligne in ("sompitra_objects 1", "sompitra_objects_damaged 1", 'sompitra_requests_total{method="GET",status="200"} 2'):
+        attendre(f"rapport : {ligne}", ligne in texte.splitlines(), texte)
+    attendre("rapport : ni clé d'accès, ni clé d'objet", SECRET not in texte and "tafarina" not in texte)
+    attendre("rapport : rien d'autre à cette adresse", lire(PORT + 1, "/tafarina/a")[0] == 404)
+    p.terminate()
+    attendre("rapport : arrêt propre", p.wait(10) == 0)
+
+
 def journal_ferme(dossier):
     """Un journal qui ne peut plus s'écrire (disque plein, lecteur parti) ne doit pas arrêter le service."""
     p, _ = lancer(dossier, sortie=subprocess.PIPE)
@@ -479,6 +512,54 @@ def places(dossier):
     attendre("places prises : arrêt propre", p.wait(12) == 0)
 
 
+def garde(dossier):
+    """Un objet gardé résiste aux suppressions et aux remplacements, même simultanés, même sans le réglage."""
+    p, env = lancer(dossier)
+    demander("PUT", "/tafarina/avant", b"libre")
+    p.terminate()
+    p.wait()
+    p, env = lancer(dossier, SOMPITRA_KEEP_DAYS="30")
+    preuve = os.urandom(200_000)
+    attendre("garde : dépôt accepté", demander("PUT", "/tafarina/preuve", preuve)[0] == 200)
+    s, corps = demander("DELETE", "/tafarina/preuve")
+    attendre("garde : suppression refusée", s == 403 and b"AccessDenied" in corps, (s, corps))
+    attendre("garde : remplacement refusé", demander("PUT", "/tafarina/preuve", b"autre")[0] == 403)
+    attendre("garde : même dépôt renvoyé, accepté", demander("PUT", "/tafarina/preuve", preuve)[0] == 200)
+    attendre("garde : un objet déposé avant reste libre", demander("DELETE", "/tafarina/avant")[0] == 204)
+
+    premiers = {}
+
+    def disputer(fil):
+        """Chacun dépose et supprime les mêmes clés : le premier contenu accepté doit rester."""
+        alea, gagnes = random.Random(fil), []
+        for _ in range(150):
+            cle = f"/tafarina/dispute/{alea.randrange(20)}"
+            if alea.random() < 0.6:
+                corps = f"{fil}-{alea.random()}".encode()
+                if demander("PUT", cle, corps)[0] == 200:
+                    gagnes.append((cle, corps))
+            elif demander("DELETE", cle)[0] == 204:
+                gagnes.append((cle, None))  # permis seulement tant que la clé n'existe pas
+        return gagnes
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for cle, corps in (g for gagnes in pool.map(disputer, range(8)) for g in gagnes):
+            if corps is not None:
+                premiers.setdefault(cle, []).append(corps)
+    attendre("garde : un seul dépôt accepté par clé, huit clients à la fois",
+             premiers and all(len(c) == 1 and demander("GET", cle) == (200, c[0]) for cle, c in premiers.items()), premiers)
+    p.kill()
+    p.wait()
+    p, env = lancer(dossier)
+    attendre("garde : le réglage retiré, l'objet reste gardé",
+             demander("DELETE", "/tafarina/preuve")[0] == 403 and demander("GET", "/tafarina/preuve") == (200, preuve))
+    attendre("garde : les nouveaux dépôts sont libres",
+             demander("PUT", "/tafarina/n", b"1")[0] == 200 and demander("DELETE", "/tafarina/n")[0] == 204)
+    attendre("garde : verify", subprocess.run([BINAIRE, "verify"], env=env, capture_output=True).returncode == 0)
+    p.kill()
+    p.wait()
+
+
 def coupures(dossier, tours=25):
     """Tue le service en pleine écriture : tout dépôt confirmé doit être relu, aucun objet ne doit être abîmé."""
     confirmes, verrou, alea = {}, threading.Lock(), random.Random(1)
@@ -528,7 +609,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (deformees, concurrence, places, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
+for essai in (deformees, concurrence, garde, places, rapport, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:
