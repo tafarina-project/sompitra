@@ -217,12 +217,12 @@ impl App {
             r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
             r
         });
-        // `path` est encodé par le client : il ne peut pas porter de retour à la ligne.
+        // Échappé : un chemin peut porter, même sans clé, des caractères qui commandent le terminal du lecteur.
         // Coupé : n'importe qui peut demander un chemin de 64 Ko, et remplir ainsi le journal.
-        let shown = &path[..path.floor_char_boundary(MAX_LOGGED_PATH)];
+        let shown = &path.as_bytes()[..path.len().min(MAX_LOGGED_PATH)];
         let cut = if shown.len() < path.len() { "…" } else { "" };
         let (status, ms) = (reply.status().as_u16(), started.elapsed().as_millis());
-        journal::line(format!("{id} {method} {shown}{cut} {status} {ms} ms"));
+        journal::line(format!("{id} {method} {}{cut} {status} {ms} ms", shown.escape_ascii()));
         if let Ok(id) = HeaderValue::from_str(&id) {
             reply.headers_mut().insert("x-amz-request-id", id);
         }
@@ -290,6 +290,9 @@ impl App {
         if key.len() > MAX_KEY {
             return Err(Failure(StatusCode::BAD_REQUEST, "KeyTooLongError", "Clé de plus de 1024 octets."));
         }
+        if asks_unsupported(req.method(), req.headers()) {
+            return Err(Failure::UNSUPPORTED);
+        }
         let key = key.to_owned();
         match *req.method() {
             // Seul un dépôt a un corps : lui seul doit en annoncer l'empreinte. Le SDK Java ne la donne pas ailleurs.
@@ -309,9 +312,6 @@ impl App {
     }
 
     async fn put(self: &Arc<Self>, key: String, expected: [u8; 32], req: Request<Incoming>) -> Result<Reply, Failure> {
-        if asks_unsupported(req.headers()) {
-            return Err(Failure::UNSUPPORTED);
-        }
         let length = req
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -442,22 +442,29 @@ impl App {
 }
 
 /// En-têtes dont l'effet serait perdu en silence : mieux vaut refuser que faire croire.
-fn asks_unsupported(headers: &HeaderMap) -> bool {
+fn asks_unsupported(method: &Method, headers: &HeaderMap) -> bool {
+    // Une condition ignorée ferait écrire, effacer ou rendre un autre objet que celui attendu. À la lecture,
+    // `If-None-Match` et `If-Modified-Since` n'évitent qu'un transfert : les ignorer est permis.
+    const CONDITIONS: [&str; 3] = ["if-match", "if-unmodified-since", "x-amz-if-"];
+    const WRITE_CONDITIONS: [&str; 2] = ["if-none-match", "if-modified-since"];
+    const DESCRIPTION: [&str; 12] = [
+        "cache-control",
+        "content-disposition",
+        "content-encoding",
+        "content-language",
+        "expires",
+        "x-amz-meta-",
+        "x-amz-copy-",
+        "x-amz-server-side-",
+        "x-amz-object-lock-",
+        "x-amz-tagging",
+        "x-amz-acl",
+        "x-amz-grant-",
+    ];
+    let reading = matches!(*method, Method::GET | Method::HEAD);
     headers.keys().any(|k| {
-        let k = k.as_str();
-        k == "if-match"
-            || k == "if-none-match"
-            || [
-                "x-amz-meta-",
-                "x-amz-copy-",
-                "x-amz-server-side-",
-                "x-amz-object-lock-",
-                "x-amz-tagging",
-                "x-amz-acl",
-                "x-amz-grant-",
-            ]
-            .iter()
-            .any(|p| k.starts_with(p))
+        let starts = |list: &[&str]| list.iter().any(|p| k.as_str().starts_with(p));
+        starts(&CONDITIONS) || (!reading && starts(&WRITE_CONDITIONS)) || (*method == Method::PUT && starts(&DESCRIPTION))
     })
 }
 
