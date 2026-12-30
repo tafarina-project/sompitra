@@ -115,7 +115,7 @@ fn export(root: &Path) -> Result<(), String> {
     })
 }
 
-/// L'inverse de l'export : pour reprendre les fichiers d'un autre stockage. Un objet de même clé est remplacé.
+/// Pour reprendre les fichiers d'un autre stockage. Un objet de même clé est remplacé.
 fn import(root: &Path) -> Result<(), String> {
     let dir = config::data(&config::env);
     let store = Store::open(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?;

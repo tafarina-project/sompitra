@@ -49,13 +49,15 @@ Il n'en dépend pas.
 
 ## Ce qu'il ne fait pas
 
-Liste des objets, dépôt en plusieurs parties, liens signés, lecture partielle, métadonnées, versions,
-dépôts et suppressions sous condition, plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre
-reçoit une erreur, presque toujours `NotImplemented`, tout comme un dépôt avec `Content-Encoding`, `Content-Disposition` ou
-`Cache-Control`. Seuls sont ignorés, à la lecture, `If-None-Match` et `If-Modified-Since` : l'objet est rendu en
-entier. Au dépôt, `Content-MD5` et `x-amz-checksum-sha256` sont contrôlés ; les autres sommes, que les SDK ajoutent
-d'eux-mêmes, et la classe de stockage sont ignorées : l'empreinte SHA-256 signée protège déjà le contenu. Le service parle HTTP : le garder sur un réseau interne, ou derrière un proxy qui porte le HTTPS. Le
-HTTPS change la signature de certains clients : voir le [tableau des clients](#brancher-une-application).
+Liste des objets, dépôt en plusieurs parties, liens signés, lecture partielle, métadonnées, versions, dépôts
+et suppressions sous condition, plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre reçoit
+une erreur, presque toujours `NotImplemented`, tout comme un dépôt avec `Content-Encoding`,
+`Content-Disposition` ou `Cache-Control`. Seuls sont ignorés, à la lecture, `If-None-Match` et
+`If-Modified-Since` : l'objet est rendu en entier. Au dépôt, `Content-MD5` et `x-amz-checksum-sha256` sont
+contrôlés ; les autres sommes, que les SDK ajoutent d'eux-mêmes, et la classe de stockage sont ignorées :
+l'empreinte SHA-256 signée protège déjà le contenu. Le service parle HTTP : le garder sur un réseau interne,
+ou derrière un proxy qui porte le HTTPS. Le HTTPS change la signature de certains clients : voir le [tableau
+des clients](#brancher-une-application).
 
 ## Essayer
 
