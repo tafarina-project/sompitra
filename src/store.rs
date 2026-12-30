@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::Md5;
@@ -40,6 +41,10 @@ pub struct Card {
     pub content_type: String,
     /// Secondes depuis 1970.
     pub modified: u64,
+    /// Échéance, en secondes depuis 1970, avant laquelle l'objet ne peut être ni supprimé ni remplacé. Écrite
+    /// avec l'objet : changer ou perdre le réglage ne libère pas ce qui est déjà gardé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_until: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -50,6 +55,8 @@ pub enum StoreError {
     Md5,
     /// Le fichier de l'objet est abîmé.
     Damaged(String),
+    /// L'objet est gardé jusqu'à son échéance.
+    Kept,
     Io(io::Error),
 }
 
@@ -64,15 +71,23 @@ impl std::fmt::Display for StoreError {
         match self {
             Self::Digest | Self::Md5 => write!(f, "contenu différent de l'empreinte annoncée"),
             Self::Damaged(why) => write!(f, "objet abîmé : {why}"),
+            Self::Kept => write!(f, "objet gardé jusqu'à son échéance"),
             Self::Io(e) => write!(f, "disque : {e}"),
         }
     }
 }
 
+/// Un verrou par dossier d'objets : entre le contrôle de l'échéance et le renommage ou la suppression, personne
+/// d'autre ne change un objet de ce dossier.
+type Locks = Arc<[Mutex<()>; 256]>;
+
 pub struct Store {
     objects: PathBuf,
     tmp: PathBuf,
     next: AtomicU64,
+    locks: Locks,
+    /// Secondes de garde des nouveaux objets.
+    keep: u64,
     /// Garde le verrou du dossier tant que le service tourne.
     _lock: Option<File>,
 }
@@ -99,6 +114,33 @@ fn close_to_others(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn new_locks() -> Locks {
+    Arc::new(std::array::from_fn(|_| Mutex::new(())))
+}
+
+fn lock_of<'a>(locks: &'a Locks, path: &Path) -> MutexGuard<'a, ()> {
+    let shard = path.parent().and_then(Path::file_name).and_then(|n| u8::from_str_radix(n.to_str()?, 16).ok());
+    locks[usize::from(shard.expect("dossier d'objets"))].lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// La fiche de l'objet rangé là, s'il est encore gardé. Si la garde est en service, un objet dont la fiche est
+/// abîmée est une erreur : dans le doute, il reste en place.
+fn kept(path: &Path, keeping: bool) -> Result<Option<Card>, StoreError> {
+    let file = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    match Reader::new(file) {
+        Ok(r) => Ok(Some(r.card).filter(|c| c.keep_until.is_some_and(|end| end > epoch()))),
+        Err(StoreError::Damaged(_)) if !keeping => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -106,7 +148,14 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 impl Store {
     /// Ouvre le dossier pour y écrire : un seul service à la fois. Efface les dépôts interrompus.
     pub fn open(root: &Path) -> io::Result<Self> {
-        let store = Self { objects: root.join("objects"), tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None };
+        let store = Self {
+            objects: root.join("objects"),
+            tmp: root.join("tmp"),
+            next: AtomicU64::new(0),
+            locks: new_locks(),
+            keep: 0,
+            _lock: None,
+        };
         private_dir(&store.tmp)?;
         private_dir(&store.objects)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(root.join("lock"))?;
@@ -132,7 +181,13 @@ impl Store {
     pub fn open_read_only(root: &Path) -> io::Result<Self> {
         let objects = root.join("objects");
         fs::read_dir(&objects)?;
-        Ok(Self { objects, tmp: root.join("tmp"), next: AtomicU64::new(0), _lock: None })
+        Ok(Self { objects, tmp: root.join("tmp"), next: AtomicU64::new(0), locks: new_locks(), keep: 0, _lock: None })
+    }
+
+    /// Garde les nouveaux objets ce nombre de jours.
+    pub fn keep_days(mut self, days: u64) -> Self {
+        self.keep = days * 86_400;
+        self
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -158,6 +213,8 @@ impl Store {
         Ok(Writer {
             file,
             tmp: Some(tmp),
+            locks: self.locks.clone(),
+            keep: self.keep,
             target: self.path(key),
             key: key.to_owned(),
             content_type: content_type.to_owned(),
@@ -181,13 +238,18 @@ impl Store {
     }
 
     /// Supprime l'objet. Faux s'il n'existait pas.
-    pub fn delete(&self, key: &str) -> io::Result<bool> {
+    pub fn delete(&self, key: &str) -> Result<bool, StoreError> {
         let path = self.path(key);
+        let alone = lock_of(&self.locks, &path);
+        if kept(&path, self.keep > 0)?.is_some() {
+            return Err(StoreError::Kept);
+        }
         let existed = match fs::remove_file(&path) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
+        drop(alone);
         // Même absent : une demande précédente a pu l'effacer sans que le disque l'ait encore retenu.
         sync_dir(path.parent().expect("chemin d'objet"))?;
         Ok(existed)
@@ -259,6 +321,8 @@ impl Store {
 pub struct Writer {
     file: File,
     tmp: Option<PathBuf>,
+    locks: Locks,
+    keep: u64,
     target: PathBuf,
     key: String,
     content_type: String,
@@ -288,14 +352,26 @@ impl Writer {
         if sha.as_slice() != expected {
             return Err(StoreError::Digest);
         }
-        let card = Card {
+        let locks = self.locks.clone();
+        let alone = lock_of(&locks, &self.target);
+        let old = kept(&self.target, self.keep > 0)?;
+        let now = epoch();
+        let mut card = Card {
             key: std::mem::take(&mut self.key),
             size: self.size,
             sha256: hex(&sha),
             md5: hex(&std::mem::take(&mut self.md5).finalize()),
             content_type: std::mem::take(&mut self.content_type),
-            modified: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            modified: now,
+            keep_until: (self.keep > 0).then(|| now + self.keep),
         };
+        if let Some(old) = old {
+            // Le même dépôt, renvoyé par un client qui n'a pas reçu la réponse : il réussit et ne change rien.
+            card = Card { modified: old.modified, keep_until: old.keep_until, ..card };
+            if card != old {
+                return Err(StoreError::Kept);
+            }
+        }
         let json = serde_json::to_vec(&card).map_err(io::Error::from)?;
         let mut tail = Sha256::digest(&json).to_vec();
         tail.extend((json.len() as u32).to_be_bytes());
@@ -308,6 +384,7 @@ impl Writer {
             self.tmp = Some(tmp);
             return Err(e.into());
         }
+        drop(alone);
         sync_dir(self.target.parent().expect("chemin d'objet"))?;
         Ok(card)
     }
@@ -592,6 +669,83 @@ mod tests {
         assert!(store.import(files.path(), |_| ()).is_err());
         assert!(store.read("lien").unwrap().is_none());
         assert_eq!(tmp_files(dir.path()), 0);
+    }
+
+    fn try_put(store: &Store, key: &str, body: &[u8]) -> Result<Card, StoreError> {
+        let mut w = store.writer(key, "text/plain").unwrap();
+        w.write(body).unwrap();
+        w.commit(&Sha256::digest(body).into())
+    }
+
+    #[test]
+    fn un_objet_garde_reste_meme_sans_le_reglage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put(&store, "avant", b"libre");
+        let store = store.keep_days(1);
+        let first = put(&store, "k", b"preuve");
+        for store in [store, Store::open(dir.path()).unwrap_or_else(|_| Store::open_read_only(dir.path()).unwrap())] {
+            assert!(matches!(store.delete("k"), Err(StoreError::Kept)));
+            assert!(matches!(try_put(&store, "k", b"autre"), Err(StoreError::Kept)));
+            // Renvoyer le même contenu réussit, sans repousser l'échéance.
+            assert_eq!(try_put(&store, "k", b"preuve").unwrap(), first);
+            assert_eq!(get(&store, "k"), b"preuve");
+        }
+        assert_eq!(tmp_files(dir.path()), 0);
+        // Un objet déposé avant n'est pas gardé.
+        assert!(Store::open(dir.path()).unwrap().keep_days(1).delete("avant").unwrap());
+    }
+
+    #[test]
+    fn un_objet_se_libere_a_son_echeance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.keep = 2;
+        put(&store, "a", b"1");
+        put(&store, "b", b"1");
+        assert!(store.delete("a").is_err());
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        assert!(store.delete("a").unwrap());
+        assert_eq!(get(&store, "b"), b"1");
+        put(&store, "b", b"2");
+        assert_eq!(get(&store, "b"), b"2");
+    }
+
+    #[test]
+    fn dans_le_doute_un_objet_abime_reste() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().keep_days(1);
+        put(&store, "k", b"x");
+        fs::write(store.path("k"), b"illisible, et assez long pour porter une fin de fichier").unwrap();
+        assert!(matches!(store.delete("k"), Err(StoreError::Damaged(_))));
+        assert!(matches!(try_put(&store, "k", b"y"), Err(StoreError::Damaged(_))));
+        // Sans la garde, il se supprime comme avant.
+        assert!(store.keep_days(0).delete("k").unwrap());
+    }
+
+    #[test]
+    fn un_seul_de_plusieurs_depots_simultanes_est_garde() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().keep_days(1);
+        for round in 0..20 {
+            let key = format!("k{round}");
+            let won: Vec<u8> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8u8)
+                    .map(|i| {
+                        (
+                            i,
+                            s.spawn({
+                                let (store, key) = (&store, &key);
+                                move || try_put(store, key, &[i]).is_ok()
+                            }),
+                        )
+                    })
+                    .collect();
+                all.into_iter().filter_map(|(i, t)| t.join().unwrap().then_some(i)).collect()
+            });
+            assert_eq!(won.len(), 1);
+            assert_eq!(get(&store, &key), won);
+        }
     }
 
     #[test]

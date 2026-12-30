@@ -11,6 +11,8 @@ pub struct Config {
     pub access_key: String,
     pub secret_key: String,
     pub max_object: u64,
+    /// Jours pendant lesquels un objet déposé ne peut être ni supprimé ni remplacé. Zéro : aucun.
+    pub keep_days: u64,
 }
 
 /// Toutes les adresses IPv4 : `[::]:3900` pour écouter aussi en IPv6.
@@ -40,6 +42,12 @@ fn value(get: Env, name: &str) -> Option<String> {
 /// travailler dans un autre dossier.
 pub fn data(get: Env) -> PathBuf {
     value(get, "SOMPITRA_DATA").unwrap_or_else(|| "/data".into()).into()
+}
+
+/// Durée de garde, en jours. Lue aussi par `sompitra import`.
+pub fn keep_days(get: Env) -> Result<u64, String> {
+    let days = value(get, "SOMPITRA_KEEP_DAYS").unwrap_or_else(|| "0".into());
+    days.parse().ok().filter(|d| *d <= 36_500).ok_or_else(|| format!("SOMPITRA_KEEP_DAYS « {days} » : de 0 à 36500"))
 }
 
 /// Adresse d'écoute.
@@ -88,6 +96,7 @@ impl Config {
                 .ok_or_else(|| format!("SOMPITRA_MAX_OBJECT_MB « {max} » : de 1 à 5120"))?
                 * 1024
                 * 1024,
+            keep_days: keep_days(get)?,
         })
     }
 }
@@ -140,6 +149,8 @@ mod tests {
             ("SOMPITRA_LISTEN", "3900"),
             ("SOMPITRA_MAX_OBJECT_MB", "0"),
             ("SOMPITRA_MAX_OBJECT_MB", "beaucoup"),
+            ("SOMPITRA_KEEP_DAYS", "-1"),
+            ("SOMPITRA_KEEP_DAYS", "30 jours"),
         ] {
             assert!(read(&[("SOMPITRA_ACCESS_KEY", "a"), ("SOMPITRA_SECRET_KEY", SECRET), (name, bad)]).is_err(), "{name}={bad}");
         }
