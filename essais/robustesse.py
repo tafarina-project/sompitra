@@ -609,8 +609,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (deformees, concurrence, places, rapport, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
-for essai in (deformees, concurrence, garde, places, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
+for essai in (deformees, concurrence, garde, places, rapport, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:

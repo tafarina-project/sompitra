@@ -167,6 +167,7 @@ Avec `SOMPITRA_CHECK_HOURS`, le service relit tous les objets au démarrage puis
 seconde au plus. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
 À surveiller : `sompitra_objects_damaged` au-dessus de zéro, `sompitra_disk_free_bytes` qui baisse, et les réponses
 `5xx` de `sompitra_requests_total`.
+
 ## Garder des sauvegardes intactes
 
 Avec `SOMPITRA_KEEP_DAYS=30`, un objet déposé ne peut être ni supprimé ni remplacé pendant trente jours : la demande
