@@ -161,19 +161,25 @@ service en marche. Sur le serveur principal, en root, à intervalle régulier :
 
 ```bash
 D=/srv/sompitra    # le dossier des objets, ici le même sur les deux serveurs ; y créer « tmp » sur le second
-[ -e $D/lock ] && rsync -a --numeric-ids --delete --fsync --modify-window=-1 --temp-dir=tmp \
-  --exclude=/tmp --exclude=/lock $D/ secours:$D/
+[ -e $D/lock ] && ssh secours "[ ! -e $D/lock ]" && \
+  rsync -a --numeric-ids --delete --fsync --modify-window=-1 --temp-dir=tmp --exclude=/tmp --exclude=/lock $D/ secours:$D/
 ```
 
 - `[ -e $D/lock ]` évite de vider la copie quand le disque principal n'est pas monté.
+- `ssh secours "[ ! -e $D/lock ]"` arrête la copie dès que Sompitra a démarré sur le second serveur. Sans cela, l'ancien
+  serveur principal, une fois rallumé, **effacerait les dépôts faits depuis le relais**.
 - `--modify-window=-1` est **indispensable** : sans lui, `rsync` manque un objet remplacé dans la même seconde par
   un autre de même taille.
 - Le code 24, « file has vanished », est normal : un objet a été supprimé pendant la copie.
 
 Sur le second serveur, laisser Sompitra arrêté et lancer `sompitra verify` de temps en temps. Pour prendre le relais :
-arrêter le premier service et la copie, démarrer Sompitra sur le second avec les mêmes clés, puis y envoyer
-l'application. **Les dépôts faits depuis la dernière copie sont perdus.** Ce n'est pas une sauvegarde : une suppression
-par erreur est copiée aussi.
+arrêter le premier service et la copie en cours, démarrer Sompitra sur le second avec les mêmes clés, puis y envoyer
+l'application. **Les dépôts faits depuis la dernière copie sont perdus.** Ce n'est pas une sauvegarde : une
+suppression par erreur est copiée aussi.
+
+Pour revenir au premier serveur : arrêter les deux services, lancer sur le premier la même commande `rsync` dans l'autre
+sens (`secours:$D/ $D/`, sans les deux contrôles), y démarrer Sompitra, puis effacer `lock` sur le second pour que
+les copies reprennent.
 
 ## Reprendre les fichiers d'un autre stockage
 
