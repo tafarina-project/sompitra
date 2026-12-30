@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sompitra::config::{self, Config};
 use sompitra::journal;
-use sompitra::server::{App, MAX_CONNECTIONS, listen, serve};
+use sompitra::server::{App, MAX_CONNECTIONS, check_regularly, listen, serve, serve_report};
 use sompitra::store::{Reader, Store, export_path};
 
 const USAGE: &str = "sompitra                    démarre le service
@@ -64,7 +64,15 @@ fn run() -> Result<(), String> {
             config.region,
             config.listen
         ));
-        serve(listener, Arc::new(App::new(config, store)), async move {
+        let report = config.report;
+        let app = Arc::new(App::new(config, store));
+        if let Some(address) = report {
+            let listener = listen(address).map_err(|e| format!("rapport sur {address} : {e}"))?;
+            journal::line(format!("rapport sur http://{address}/metrics"));
+            tokio::spawn(serve_report(listener, app.clone()));
+        }
+        check_regularly(app.clone());
+        serve(listener, app, async move {
             tokio::select! { _ = term.recv() => (), _ = int.recv() => () }
         })
         .await;

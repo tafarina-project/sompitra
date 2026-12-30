@@ -133,6 +133,39 @@ def hostile(dossier):
     attendre("arrêt propre", p.wait(10) == 0)
 
 
+def rapport(dossier):
+    """Le rapport est fermé par défaut, à part du service, et voit un objet abîmé sans qu'on le demande."""
+    def lire(port, chemin="/metrics"):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", chemin)
+        r = c.getresponse()
+        return r.status, r.read().decode()
+
+    p, _ = lancer(dossier)
+    demander("PUT", "/tafarina/a", b"intact")
+    demander("PUT", "/tafarina/b", b"bientot abime")
+    attendre("rapport : absent du port des objets", lire(PORT)[0] == 403)
+    p.terminate()
+    p.wait(10)
+    victime = max(pathlib.Path(dossier, "objects").glob("*/*"), key=lambda f: f.stat().st_size)
+    victime.write_bytes(b"X" + victime.read_bytes()[1:])
+    p, _ = lancer(dossier, SOMPITRA_REPORT_LISTEN=f"127.0.0.1:{PORT + 1}", SOMPITRA_CHECK_HOURS="1", erreurs=subprocess.DEVNULL)
+    demander("GET", "/tafarina/a")
+    muettes = [socket.create_connection(("127.0.0.1", PORT + 1)) for _ in range(20)]
+    attendre("rapport assailli : le service répond", demander("GET", "/tafarina/a")[0] == 200)
+    for m in muettes:
+        m.close()
+    time.sleep(0.5)
+    statut, texte = lire(PORT + 1)
+    attendre("rapport : servi", statut == 200, statut)
+    for ligne in ("sompitra_objects 1", "sompitra_objects_damaged 1", 'sompitra_requests_total{method="GET",status="200"} 2'):
+        attendre(f"rapport : {ligne}", ligne in texte.splitlines(), texte)
+    attendre("rapport : ni clé d'accès, ni clé d'objet", SECRET not in texte and "tafarina" not in texte)
+    attendre("rapport : rien d'autre à cette adresse", lire(PORT + 1, "/tafarina/a")[0] == 404)
+    p.terminate()
+    attendre("rapport : arrêt propre", p.wait(10) == 0)
+
+
 def journal_ferme(dossier):
     """Un journal qui ne peut plus s'écrire (disque plein, lecteur parti) ne doit pas arrêter le service."""
     p, _ = lancer(dossier, sortie=subprocess.PIPE)
@@ -528,7 +561,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (deformees, concurrence, places, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
+for essai in (deformees, concurrence, places, rapport, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:

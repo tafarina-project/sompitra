@@ -380,6 +380,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

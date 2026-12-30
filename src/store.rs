@@ -140,6 +140,12 @@ impl Store {
         self.objects.join(&name[..2]).join(&name[2..])
     }
 
+    /// Octets libres pour ce compte, et taille du disque.
+    pub fn disk(&self) -> io::Result<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.objects)?;
+        Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
+    }
+
     /// Le dossier accepte-t-il une écriture ? Pour le contrôle de santé.
     pub fn writable(&self) -> io::Result<()> {
         let probe = self.tmp_path();

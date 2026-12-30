@@ -130,6 +130,8 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `SOMPITRA_MAX_OBJECT_MB` | `100` | Taille maximale d'un objet |
 | `SOMPITRA_DATA` | `/data` | Dossier des objets |
 | `SOMPITRA_LISTEN` | `0.0.0.0:3900` | Adresse d'écoute |
+| `SOMPITRA_REPORT_LISTEN` | aucune | Adresse du [rapport](#surveiller), par exemple `0.0.0.0:9100` |
+| `SOMPITRA_CHECK_HOURS` | `0` | Heures entre deux relectures de tous les objets ; `0` : jamais, `168` : chaque semaine |
 
 | Commande | Effet |
 |---|---|
@@ -153,6 +155,17 @@ un mélange des deux : renvoyer le dépôt.
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
 absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
 du service (10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
+
+## Surveiller
+
+Avec `SOMPITRA_REPORT_LISTEN`, `GET /metrics` rend un rapport au format de Prometheus : requêtes par méthode et par
+statut, durées, connexions, transferts en cours, place libre. Il ne contient aucune clé, mais **il est servi sans
+signature** : garder cette adresse sur un réseau interne.
+
+Avec `SOMPITRA_CHECK_HOURS`, le service relit tous les objets au démarrage puis à intervalle régulier, à 20 Mo par
+seconde au plus. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
+À surveiller : `sompitra_objects_damaged` au-dessus de zéro, `sompitra_disk_free_bytes` qui baisse, et les réponses
+`5xx` de `sompitra_requests_total`.
 
 ## Garder une copie de secours sur un second serveur
 

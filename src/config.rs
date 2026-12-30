@@ -11,6 +11,10 @@ pub struct Config {
     pub access_key: String,
     pub secret_key: String,
     pub max_object: u64,
+    /// Adresse du rapport. Sans elle, il n'est servi nulle part.
+    pub report: Option<SocketAddr>,
+    /// Heures entre deux relectures de tous les objets. Zéro : jamais.
+    pub check_hours: u64,
 }
 
 /// Toutes les adresses IPv4 : `[::]:3900` pour écouter aussi en IPv6.
@@ -74,6 +78,8 @@ impl Config {
             return Err(format!("SOMPITRA_BUCKET « {bucket} » : de 3 à 63 minuscules, chiffres ou tirets"));
         }
         let max = or("SOMPITRA_MAX_OBJECT_MB", "100");
+        let report = value("SOMPITRA_REPORT_LISTEN");
+        let hours = or("SOMPITRA_CHECK_HOURS", "0");
         Ok(Self {
             listen: listen(get)?,
             data: data(get),
@@ -88,6 +94,14 @@ impl Config {
                 .ok_or_else(|| format!("SOMPITRA_MAX_OBJECT_MB « {max} » : de 1 à 5120"))?
                 * 1024
                 * 1024,
+            report: report
+                .map(|r| r.parse().map_err(|_| format!("SOMPITRA_REPORT_LISTEN « {r} » : adresse:port attendu")))
+                .transpose()?,
+            check_hours: hours
+                .parse::<u64>()
+                .ok()
+                .filter(|h| *h <= 8760)
+                .ok_or_else(|| format!("SOMPITRA_CHECK_HOURS « {hours} » : de 0 à 8760"))?,
         })
     }
 }
@@ -140,6 +154,8 @@ mod tests {
             ("SOMPITRA_LISTEN", "3900"),
             ("SOMPITRA_MAX_OBJECT_MB", "0"),
             ("SOMPITRA_MAX_OBJECT_MB", "beaucoup"),
+            ("SOMPITRA_REPORT_LISTEN", "9100"),
+            ("SOMPITRA_CHECK_HOURS", "-1"),
         ] {
             assert!(read(&[("SOMPITRA_ACCESS_KEY", "a"), ("SOMPITRA_SECRET_KEY", SECRET), (name, bad)]).is_err(), "{name}={bad}");
         }
