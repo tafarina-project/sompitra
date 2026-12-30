@@ -1,7 +1,7 @@
 # ADR-0003 — Garder les objets jusqu'à une échéance
 
 - **Date** : 2026-12-30
-- **Statut** : proposé
+- **Statut** : accepté
 - **Décideur** : Leipa
 
 ## Contexte
