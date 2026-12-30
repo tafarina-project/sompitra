@@ -175,8 +175,8 @@ Avec `SOMPITRA_KEEP_DAYS=30`, un objet déposé ne peut être ni supprimé ni re
 reçoit `AccessDenied`. Un programme malveillant qui a volé la clé ne peut donc pas effacer les sauvegardes. Renvoyer
 le même contenu, avec le même `Content-Type`, réussit sans repousser l'échéance.
 
-L'échéance est écrite avec l'objet : changer ou retirer le réglage ne libère pas ce qui est déjà gardé, et n'allonge
-rien. Les objets déposés avant le réglage ne sont pas gardés. `sompitra import` lit aussi le réglage : le lui donner.
+L'échéance est écrite avec l'objet : changer ou retirer le réglage ne libère pas ce qui est déjà gardé, sauf un
+objet que le disque ne sait plus relire, et n'allonge rien. Les objets déposés avant le réglage ne sont pas gardés. `sompitra import` lit aussi le réglage : le lui donner.
 
 - **Un Sompitra réservé aux sauvegardes** : ne pas l'employer pour les fichiers d'une application qui doit pouvoir
   les supprimer, par exemple à la demande d'une personne.
