@@ -181,11 +181,14 @@ impl Store {
     /// Supprime l'objet. Faux s'il n'existait pas.
     pub fn delete(&self, key: &str) -> io::Result<bool> {
         let path = self.path(key);
-        match fs::remove_file(&path) {
-            Ok(()) => sync_dir(path.parent().expect("chemin d'objet")).map(|()| true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
+        let existed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        // Même absent : une demande précédente a pu l'effacer sans que le disque l'ait encore retenu.
+        sync_dir(path.parent().expect("chemin d'objet"))?;
+        Ok(existed)
     }
 
     /// Passe sur chaque objet, contenu contrôlé. Un objet supprimé entre-temps est ignoré.

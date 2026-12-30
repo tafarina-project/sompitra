@@ -50,8 +50,10 @@ Il n'en dépend pas.
 ## Ce qu'il ne fait pas
 
 Liste des objets, dépôt en plusieurs parties, liens signés, lecture partielle, métadonnées, versions,
-plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre reçoit une erreur `NotImplemented` ;
-seul l'en-tête `Range` est ignoré, l'objet est rendu en entier. Le service parle HTTP : le garder sur un
+dépôts et suppressions sous condition, plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre
+reçoit une erreur `NotImplemented`, tout comme un dépôt avec `Content-Encoding`, `Content-Disposition` ou
+`Cache-Control`. Seuls sont ignorés, à la lecture, `Range`, `If-None-Match` et `If-Modified-Since` : l'objet est
+rendu en entier. Le service parle HTTP : le garder sur un
 réseau interne, ou derrière un proxy qui porte le HTTPS. Le HTTPS change la signature de certains
 clients : voir le [tableau des clients](#brancher-une-application).
 

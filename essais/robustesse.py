@@ -73,9 +73,15 @@ def hostile(dossier):
     attendre("lecture sans empreinte et mal signée refusée", s == 403, s)
     statuts = [demander(m, "/tafarina/sans", **sans)[0] for m in ("HEAD", "DELETE", "HEAD")]
     attendre("en-têtes et suppression sans empreinte", statuts == [200, 204, 404], statuts)
-    for nom, valeur in (("If-None-Match", "*"), ("x-amz-copy-source", "/a/b"), ("x-amz-meta-a", "b")):
+    for nom, valeur in (("If-None-Match", "*"), ("x-amz-copy-source", "/a/b"), ("x-amz-meta-a", "b"), ("Content-Encoding", "gzip"),
+                        ("Content-Disposition", "attachment"), ("Content-Language", "fr"), ("Cache-Control", "no-store"), ("Expires", "0")):
         s, _ = demander("PUT", "/tafarina/k", b"x", {nom: valeur})
-        attendre(f"en-tête {nom} refusé", s in (400, 501), s)
+        attendre(f"dépôt : en-tête {nom} refusé", s in (400, 501), s)
+    for methode in ("GET", "HEAD", "PUT", "DELETE"):
+        s, _ = demander(methode, "/tafarina/k", b"x", {"If-Match": '"faux"'})
+        attendre(f"{methode} : condition If-Match refusée", s == 501, s)
+    lu = demander("GET", "/tafarina/k", entetes={"If-None-Match": '"faux"'})
+    attendre("lecture : If-None-Match ignoré, objet intact", lu == (200, b"preuve"), lu)
     for chemin in ("/tafarina/../../etc/passwd", "/tafarina/%2e%2e%2f%2e%2e%2fetc/passwd", "/tafarina/%00", "/", "//", "/tafarina/%ff"):
         s = brut(f"GET {chemin} HTTP/1.1\r\nHost: x\r\n\r\n".encode()).split(b" ")[1]
         attendre(f"chemin {chemin}", s in (b"400", b"403"), s)
@@ -116,6 +122,21 @@ def journal_ferme(dossier):
     attendre("journal fermé : dépôt et lecture", demander("PUT", "/tafarina/j", b"j")[0] == 200 and demander("GET", "/tafarina/j") == (200, b"j"))
     p.send_signal(signal.SIGTERM)
     attendre("journal fermé : arrêt propre", p.wait(10) == 0)
+
+
+def journal_lisible(dossier):
+    """Un inconnu ne peut pas écrire dans le journal de quoi commander le terminal de qui le lit."""
+    chemin = pathlib.Path(dossier, "journal")
+    with open(chemin, "wb") as sortie:
+        p, _ = lancer(dossier, sortie=sortie)
+        for octets in (b"\xc2\x9b31m", b"\xe2\x80\xae", b"\xc2\x85x", b"\x1b[31m"):
+            brut(b"GET /" + octets + b"marque HTTP/1.1\r\nHost: x\r\n\r\n")
+        p.terminate()
+        p.wait(10)
+    texte = chemin.read_bytes()
+    attendre("journal : chemins d'inconnus échappés", rb"\xc2\x9b31mmarque" in texte and texte.count(b"marque") >= 2)
+    lignes = [l for l in texte.splitlines() if b"marque" in l]
+    attendre("journal : aucun caractère de commande", all(32 <= o < 127 for l in lignes for o in l))
 
 
 def journal_bloque(dossier):
@@ -412,7 +433,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (deformees, concurrence, places, journal_ferme, journal_bloque, client_qui_ne_lit_pas):
+for essai in (deformees, concurrence, places, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:
