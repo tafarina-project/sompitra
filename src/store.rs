@@ -370,6 +370,11 @@ impl Reader {
         Ok(Self { file, left: card.size, card, small })
     }
 
+    /// Le contenu est-il déjà en mémoire ?
+    pub fn is_small(&self) -> bool {
+        self.small.is_some()
+    }
+
     /// Tout le contenu, s'il est déjà en mémoire.
     pub fn take_small(&mut self) -> Option<Vec<u8>> {
         self.left = if self.small.is_some() { 0 } else { self.left };

@@ -30,12 +30,13 @@ use crate::store::{Card, MAX_KEY, Store, StoreError};
 /// Connexions ouvertes. Au-delà, une connexion inutile cède sa place.
 pub const MAX_CONNECTIONS: usize = 512;
 /// Dépôts, et lectures d'objets trop grands pour partir d'un coup. Ils durent autant que le client est lent :
-/// au-delà, le suivant attend. Avec les contrôles et les connexions, de quoi rester sous 1 024 fichiers ouverts,
-/// la limite habituelle d'un programme.
+/// au-delà, le suivant attend. Un dépôt ouvre deux fichiers, l'objet puis son dossier : avec les connexions et les
+/// travaux brefs, 512 + 2 × 192 + 64 = 960, sous les 1 024 fichiers ouverts permis d'habitude à un programme.
 const MAX_TRANSFERS: usize = 192;
-/// Contrôles d'objets avant envoi, qui occupent le disque et non le client. À part des transferts : des clients
-/// lents ne retiennent donc pas les petites lectures.
+/// Parmi eux, contrôles de grands objets avant envoi, pour ne pas disperser le disque.
 const MAX_CHECKS: usize = 64;
+/// Travaux brefs : fiches, petits objets, suppressions. À part des transferts : des clients lents ne les retiennent pas.
+const MAX_QUICK: usize = 64;
 /// Tampon d'envoi du noyau, qui le double. Sans cette borne il atteint 4 Mo, et le noyau ne redemande des
 /// données qu'une fois un bon tiers vidé : un client lent mais régulier passait pour muet au bout de `IDLE`.
 const SEND_BUFFER: u32 = 256 * 1024;
@@ -53,6 +54,7 @@ pub struct App {
     store: Store,
     transfers: Arc<Semaphore>,
     checks: Arc<Semaphore>,
+    quick: Arc<Semaphore>,
     requests: AtomicU64,
     /// Dernier contrôle de santé. Le verrou n'en laisse courir qu'un à la fois.
     health: Mutex<Option<(Instant, bool)>>,
@@ -212,6 +214,7 @@ impl App {
             store,
             transfers: Arc::new(Semaphore::new(MAX_TRANSFERS)),
             checks: Arc::new(Semaphore::new(MAX_CHECKS)),
+            quick: Arc::new(Semaphore::new(MAX_QUICK)),
             requests: AtomicU64::new(1),
             health: Mutex::new(None),
         }
@@ -398,45 +401,54 @@ impl App {
 
     async fn get(self: &Arc<Self>, key: String, body: Option<Work>) -> Result<Reply, Failure> {
         let with_body = body.is_some();
-        // Lire une fiche ne demande presque rien : seul un contenu à contrôler attend son tour.
-        let permit = if with_body { Some(place(&self.checks).await.ok_or(Failure::BUSY)?) } else { None };
-        let app = self.clone();
-        let (found, card) = oneshot::channel::<Result<Option<(Card, Option<Vec<u8>>)>, Failure>>();
+        // D'abord la fiche, avec le contenu s'il est petit : de quoi répondre sans jamais attendre un client lent.
+        let (app, first_key) = (self.clone(), key.clone());
+        let first = self.quick(move || {
+            let Some(mut r) = app.store.read(&first_key)? else { return Ok(None) };
+            let small = if with_body && r.is_small() { r.check().map(|()| r.take_small())? } else { None };
+            Ok(Some((r.card, small)))
+        });
+        let (mut card, mut small) = first.await?.ok_or(Failure::NO_KEY)?;
         let (tx, blocks) = mpsc::channel(1);
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            // Le contenu est contrôlé avant le premier octet envoyé : un objet abîmé donne une erreur nette.
-            let opened = app.store.read(&key).and_then(|r| match r {
-                Some(mut r) if with_body => r.check().map(|()| Some(r)),
-                other => Ok(other),
+        if with_body && small.is_none() {
+            // Les deux attentes partagent un délai. Aucun fichier n'est ouvert pendant ce temps.
+            let places = timeout(IDLE, async {
+                let transfer = self.transfers.clone().acquire_owned().await;
+                (transfer, self.checks.clone().acquire_owned().await)
             });
-            let mut reader = match opened {
-                Ok(Some(r)) => r,
-                Ok(None) => return drop(found.send(Ok(None))),
-                Err(e) => return drop(found.send(Err(e.into()))),
-            };
-            let small = if with_body { reader.take_small() } else { None };
-            if small.is_some() || !with_body {
-                return drop(found.send(Ok(Some((reader.card, small)))));
-            }
-            let Some(_permit) = runtime.block_on(place(&app.transfers)) else {
-                return drop(found.send(Err(Failure::BUSY)));
-            };
-            // Rendue seulement ici : une lecture qui attend garde son fichier ouvert, et leur nombre doit être borné.
-            drop(permit);
-            if found.send(Ok(Some((reader.card.clone(), None)))).is_err() {
-                return;
-            }
-            loop {
-                let block = reader.next_block();
-                let last = !matches!(&block, Ok(b) if !b.is_empty());
-                // Pas de délai ici : la connexion coupe elle-même un client muet, et l'envoi échoue alors.
-                if matches!(&block, Ok(b) if b.is_empty()) || tx.blocking_send(block.map(Bytes::from)).is_err() || last {
+            let (Ok(transfer), Ok(check)) = places.await.map_err(|_| Failure::BUSY)? else { return Err(Failure::BUSY) };
+            let app = self.clone();
+            let (found, opened) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _transfer = transfer;
+                // Le contenu est contrôlé avant le premier octet envoyé : un objet abîmé donne une erreur nette.
+                let checked = app.store.read(&key).and_then(|r| r.map(|mut r| r.check().map(|()| r)).transpose());
+                drop(check);
+                let mut reader = match checked {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return drop(found.send(Ok(None))),
+                    Err(e) => return drop(found.send(Err(e))),
+                };
+                // Remplacé entre-temps, l'objet peut être devenu petit.
+                let small = reader.take_small();
+                let done = small.is_some();
+                if found.send(Ok(Some((reader.card.clone(), small)))).is_err() || done {
                     return;
                 }
-            }
-        });
-        let (card, small) = card.await.map_err(|_| Failure::INTERNAL)??.ok_or(Failure::NO_KEY)?;
+                loop {
+                    let block = reader.next_block();
+                    if let Err(e) = &block {
+                        journal::error(format!("lecture de « {} » interrompue : {e}", key.escape_debug()));
+                    }
+                    let last = !matches!(&block, Ok(b) if !b.is_empty());
+                    // Pas de délai ici : la connexion coupe elle-même un client muet, et l'envoi échoue alors.
+                    if matches!(&block, Ok(b) if b.is_empty()) || tx.blocking_send(block.map(Bytes::from)).is_err() || last {
+                        return;
+                    }
+                }
+            });
+            (card, small) = opened.await.map_err(|_| Failure::INTERNAL)??.ok_or(Failure::NO_KEY)?;
+        }
         let mut reply = Response::new(match (small, body) {
             (Some(content), _) => Either::Left(Full::from(content)),
             (None, Some(work)) => Either::Right(FileBody { blocks, left: card.size, _work: work }),
@@ -455,11 +467,21 @@ impl App {
     /// Supprimer un objet absent réussit, comme dans S3.
     async fn delete(self: &Arc<Self>, key: String) -> Result<Reply, Failure> {
         let app = self.clone();
-        match tokio::task::spawn_blocking(move || app.store.delete(&key)).await {
-            Ok(result) => result.map_err(StoreError::from)?,
-            Err(_) => return Err(Failure::INTERNAL),
-        };
+        self.quick(move || Ok(app.store.delete(&key)?)).await?;
         Ok(empty(StatusCode::NO_CONTENT))
+    }
+
+    /// Un travail bref sur le disque, qui n'attend jamais le client. Ses places bornent les fichiers ouverts.
+    async fn quick<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let permit = place(&self.quick).await.ok_or(Failure::BUSY)?;
+        let done = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        });
+        Ok(done.await.map_err(|_| Failure::INTERNAL)??)
     }
 }
 

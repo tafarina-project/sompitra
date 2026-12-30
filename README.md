@@ -140,11 +140,15 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `sompitra health` | 0 si le service répond et peut écrire ; aussi `GET /health` |
 
 `export` puis `import` ne rendent pas tout : le type de contenu est perdu, et une clé avec un segment vide, `.` ou
-`..` revient sous un autre nom (`a//b` devient `a/%/b`). Pour déplacer ou sauvegarder, copier plutôt le dossier.
+`..` revient sous un autre nom (`a//b` devient `a/%/b`). Un objet dont le nom ne tient pas dans un dossier,
+comme `a` quand `a/b` existe aussi, est signalé et non exporté. Pour déplacer ou sauvegarder, copier plutôt le dossier.
 
 **Limites** : 512 connexions, dont 192 dépôts ou grandes lectures à la fois. Au-delà, une demande attend 30 secondes
-au plus, puis reçoit `SlowDown`. Un client qui n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne
+au plus, puis reçoit `SlowDown` ; les petites lectures, `HEAD` et les suppressions passent quand même. Un client qui n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne
 l'est pas.
+
+**En cas d'erreur 500 ou de connexion coupée pendant un dépôt**, l'ancien objet ou le nouveau peut être en place, jamais
+un mélange des deux : renvoyer le dépôt.
 
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
 absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte

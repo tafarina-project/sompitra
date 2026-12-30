@@ -7,6 +7,7 @@ disque plein n'est pas joué. Par exemple : sudo mount -t tmpfs -o size=30m,mode
 """
 import atexit
 import base64
+import concurrent.futures
 import datetime
 import hashlib
 import http.client
@@ -169,13 +170,22 @@ def journal_bloque(dossier):
     os.close(ecrit)
 
 
+def attendre_une_place():
+    debut = time.monotonic()
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=70)
+    c.request("GET", "/tafarina/grand", headers=signer("GET", "/tafarina/grand"))
+    statut = c.getresponse().status
+    c.close()
+    return statut, time.monotonic() - debut
+
+
 def clients_lents(dossier):
-    """70 clients lisent à 20 Ko par seconde : aucun n'est pris pour un muet, et ils ne retiennent personne."""
+    """192 clients lisent à 20 Ko par seconde : aucun n'est pris pour un muet, et ils ne retiennent personne."""
     p, _ = lancer(dossier, SOMPITRA_MAX_OBJECT_MB="50")
     demander("PUT", "/tafarina/grand", bytes(40 << 20))
     demander("PUT", "/tafarina/petit", b"x")
     lents = []
-    for _ in range(70):
+    for _ in range(192):
         l = socket.socket()
         l.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         l.connect(("127.0.0.1", PORT))
@@ -183,6 +193,10 @@ def clients_lents(dossier):
         l.sendall(f"GET /tafarina/grand HTTP/1.1\r\n{entetes}\r\n".encode())
         l.settimeout(5)
         lents.append(l)
+    # Toutes les places de transfert sont prises : 64 grandes lectures de plus attendent, et n'arrêtent pas les petites.
+    time.sleep(1)
+    grandes = concurrent.futures.ThreadPoolExecutor(64)
+    attentes = [grandes.submit(attendre_une_place) for _ in range(64)]
     debut, coupes, pire = time.monotonic(), 0, 0
     while time.monotonic() < debut + 42:
         for l in lents:
@@ -196,25 +210,33 @@ def clients_lents(dossier):
         time.sleep(1)
         if coupes:
             break
-    attendre("70 clients lents pendant 42 s : aucun coupé", not coupes, coupes)
-    attendre("70 clients lents : petite lecture et en-têtes servis en moins d'une seconde", pire < 1, pire)
+    attendre("192 clients lents pendant 42 s : aucun coupé", not coupes, coupes)
+    attendre("192 clients lents : petite lecture et en-têtes servis en moins d'une seconde", pire < 1, pire)
+    issues = [a.result() for a in attentes]
+    attendre("192 clients lents : une grande lecture de plus reçoit SlowDown en 30 s",
+             all(s == 503 and 29 < t < 33 for s, t in issues), issues)
     for l in lents:
         l.close()
     p.terminate()
-    attendre("70 clients lents : arrêt propre", p.wait(10) == 0)
+    attendre("192 clients lents : arrêt propre", p.wait(10) == 0)
 
 
 def lecteurs_immobiles(dossier):
     """511 lectures signées que personne ne lit : le service reste joignable, puis se remet."""
     p, _ = lancer(dossier, SOMPITRA_MAX_OBJECT_MB="50")
     demander("PUT", "/tafarina/grand", bytes(40 << 20))
+    demander("PUT", "/tafarina/petit", b"x")
     entetes = "".join(f"{n}: {v}\r\n" for n, v in signer("GET", "/tafarina/grand").items())
     muets = []
     for _ in range(511):
         muets.append(socket.create_connection(("127.0.0.1", PORT)))
         muets[-1].sendall(f"GET /tafarina/grand HTTP/1.1\r\n{entetes}\r\n".encode())
     time.sleep(3)
-    attendre("511 lecteurs immobiles : en-têtes servis", demander("HEAD", "/tafarina/grand")[0] == 200)
+    debut = time.monotonic()
+    servis = [demander(*d)[0] for d in (("HEAD", "/tafarina/grand"), ("GET", "/tafarina/petit"), ("DELETE", "/tafarina/petit"))]
+    duree = time.monotonic() - debut
+    attendre("511 lecteurs immobiles : en-têtes, petite lecture et suppression servis en moins d'une seconde",
+             servis == [200, 200, 204] and duree < 1, (servis, duree))
     memoire = int(re.search(r"VmHWM:\s+(\d+)", pathlib.Path(f"/proc/{p.pid}/status").read_text())[1]) // 1024
     attendre("511 lecteurs immobiles : moins de 300 Mo", memoire < 300, memoire)
     for m in muets:

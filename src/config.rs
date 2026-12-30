@@ -21,9 +21,14 @@ const MIN_SECRET: usize = 32;
 
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// L'environnement du programme.
+/// L'environnement du programme. Un réglage illisible arrête tout : le croire absent ferait prendre le défaut.
 pub fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    std::env::var_os(name).map(|v| {
+        v.into_string().unwrap_or_else(|_| {
+            eprintln!("{name} : texte UTF-8 attendu");
+            std::process::exit(1)
+        })
+    })
 }
 
 /// Un réglage, sans les blancs qui l'entourent. Vide, il vaut absent.
