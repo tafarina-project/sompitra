@@ -197,6 +197,13 @@ impl From<AuthError> for Failure {
 
 impl From<StoreError> for Failure {
     fn from(e: StoreError) -> Self {
+        if matches!(e, StoreError::Kept) {
+            return Self(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Objet gardé : ni suppression ni remplacement avant son échéance.",
+            );
+        }
         if matches!(e, StoreError::Digest) {
             return Self(
                 StatusCode::BAD_REQUEST,
@@ -489,7 +496,7 @@ impl App {
     /// Supprimer un objet absent réussit, comme dans S3.
     async fn delete(self: &Arc<Self>, key: String) -> Result<Reply, Failure> {
         let app = self.clone();
-        self.quick(move || Ok(app.store.delete(&key)?)).await?;
+        self.quick(move || app.store.delete(&key)).await?;
         Ok(empty(StatusCode::NO_CONTENT))
     }
 

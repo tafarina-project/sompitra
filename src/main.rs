@@ -44,6 +44,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let config = Config::read(&config::env)?;
     let store = Store::open(&config.data).map_err(|e| format!("dossier {} : {e}", config.data.display()))?;
+    let store = store.keep_days(config.keep_days);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         // Un fil par connexion au plus, et de quoi répondre au contrôle de santé.
@@ -126,7 +127,8 @@ fn export(root: &Path) -> Result<(), String> {
 /// Pour reprendre les fichiers d'un autre stockage. Un objet de même clé est remplacé.
 fn import(root: &Path) -> Result<(), String> {
     let dir = config::data(&config::env);
-    let store = Store::open(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?;
+    let days = config::keep_days(&config::env)?;
+    let store = Store::open(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?.keep_days(days);
     let (mut count, mut bytes) = (0u64, 0u64);
     store
         .import(root, |card| {
