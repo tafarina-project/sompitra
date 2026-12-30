@@ -1,7 +1,7 @@
 # ADR-0002 — Un rapport et une relecture régulière
 
 - **Date** : 2026-12-30
-- **Statut** : proposé
+- **Statut** : accepté
 - **Décideur** : Leipa
 
 ## Contexte
