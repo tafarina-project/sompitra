@@ -46,6 +46,8 @@ pub struct Card {
 pub enum StoreError {
     /// Le corps reçu n'a pas l'empreinte annoncée.
     Digest,
+    /// Le corps reçu n'a pas l'empreinte de `Content-MD5`.
+    Md5,
     /// Le fichier de l'objet est abîmé.
     Damaged(String),
     Io(io::Error),
@@ -60,7 +62,7 @@ impl From<io::Error> for StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Digest => write!(f, "contenu différent de l'empreinte annoncée"),
+            Self::Digest | Self::Md5 => write!(f, "contenu différent de l'empreinte annoncée"),
             Self::Damaged(why) => write!(f, "objet abîmé : {why}"),
             Self::Io(e) => write!(f, "disque : {e}"),
         }
@@ -274,6 +276,11 @@ impl Writer {
         Ok(())
     }
 
+    /// Empreinte MD5 de ce qui est écrit.
+    pub fn md5(&self) -> [u8; 16] {
+        self.md5.clone().finalize().into()
+    }
+
     /// Range l'objet si son contenu a l'empreinte attendue. Au retour, il est sur le disque : une coupure
     /// de courant ne le perd pas, et l'ancien objet de même clé reste entier jusqu'au renommage.
     pub fn commit(mut self, expected: &[u8; 32]) -> Result<Card, StoreError> {
@@ -361,6 +368,11 @@ impl Reader {
             end
         });
         Ok(Self { file, left: card.size, card, small })
+    }
+
+    /// Le contenu est-il déjà en mémoire ?
+    pub fn is_small(&self) -> bool {
+        self.small.is_some()
     }
 
     /// Tout le contenu, s'il est déjà en mémoire.

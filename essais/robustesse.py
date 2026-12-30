@@ -6,6 +6,8 @@ Le petit disque est un dossier vide, seul sur un disque de 20 à 100 Mo, que l'e
 disque plein n'est pas joué. Par exemple : sudo mount -t tmpfs -o size=30m,mode=1777 tmpfs /mnt/petit
 """
 import atexit
+import base64
+import concurrent.futures
 import datetime
 import hashlib
 import http.client
@@ -13,6 +15,7 @@ import multiprocessing
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import socket
@@ -34,9 +37,9 @@ def brut(texte, lire=True):
         return s.recv(4096) if lire else b""
 
 
-def lancer(dossier, sortie=subprocess.DEVNULL, erreurs=None):
+def lancer(dossier, sortie=subprocess.DEVNULL, erreurs=None, **reglages):
     env = {"SOMPITRA_DATA": dossier, "SOMPITRA_LISTEN": f"127.0.0.1:{PORT}", "SOMPITRA_ACCESS_KEY": CLE,
-           "SOMPITRA_SECRET_KEY": SECRET, "SOMPITRA_MAX_OBJECT_MB": "5"}
+           "SOMPITRA_SECRET_KEY": SECRET, "SOMPITRA_MAX_OBJECT_MB": "5", **reglages}
     p = subprocess.Popen([BINAIRE], env=env, stdout=sortie, stderr=erreurs)
     atexit.register(p.kill)  # un essai qui échoue ne laisse pas le service tourner
     for _ in range(200):
@@ -61,6 +64,15 @@ def hostile(dossier):
     s, _ = demander("PUT", "/tafarina/k", b"faux", empreinte=hashlib.sha256(b"autre").hexdigest())
     attendre("corps différent de son empreinte refusé", s == 400, s)
     attendre("ancien objet intact", demander("GET", "/tafarina/k") == (200, b"preuve"))
+    for nom, calcul in (("Content-MD5", hashlib.md5), ("x-amz-checksum-sha256", hashlib.sha256)):
+        juste = {nom: base64.b64encode(calcul(b"preuve").digest()).decode()}
+        attendre(f"dépôt : {nom} juste accepté", demander("PUT", "/tafarina/k", b"preuve", juste)[0] == 200)
+        s, r = demander("PUT", "/tafarina/k", b"abime", juste)
+        attendre(f"dépôt : {nom} faux refusé", s == 400 and b"BadDigest" in r, s)
+    s, _ = demander("PUT", "/tafarina/k", b"abime", {"Content-Type": "a" * 257})
+    attendre("dépôt : Content-Type trop long refusé", s == 400, s)
+    lien = brut(b"GET /tafarina/k?X-Amz-Signature=00 HTTP/1.1\r\nHost: x\r\n\r\n")
+    attendre("lien signé : dit non pris en charge", lien.startswith(b"HTTP/1.1 501"), lien[:30])
     sans = {"empreinte": "UNSIGNED-PAYLOAD"}
     demander("PUT", "/tafarina/sans", b"vrai")
     s, _ = demander("PUT", "/tafarina/sans", b"faux", **sans)
@@ -156,6 +168,83 @@ def journal_bloque(dossier):
     attendre("journal bloqué : arrêt propre", p.wait(12) == 0)
     os.close(lu)
     os.close(ecrit)
+
+
+def attendre_une_place():
+    debut = time.monotonic()
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=70)
+    c.request("GET", "/tafarina/grand", headers=signer("GET", "/tafarina/grand"))
+    statut = c.getresponse().status
+    c.close()
+    return statut, time.monotonic() - debut
+
+
+def clients_lents(dossier):
+    """192 clients lisent à 20 Ko par seconde : aucun n'est pris pour un muet, et ils ne retiennent personne."""
+    p, _ = lancer(dossier, SOMPITRA_MAX_OBJECT_MB="50")
+    demander("PUT", "/tafarina/grand", bytes(40 << 20))
+    demander("PUT", "/tafarina/petit", b"x")
+    lents = []
+    for _ in range(192):
+        l = socket.socket()
+        l.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        l.connect(("127.0.0.1", PORT))
+        entetes = "".join(f"{n}: {v}\r\n" for n, v in signer("GET", "/tafarina/grand").items())
+        l.sendall(f"GET /tafarina/grand HTTP/1.1\r\n{entetes}\r\n".encode())
+        l.settimeout(5)
+        lents.append(l)
+    # Toutes les places de transfert sont prises : 64 grandes lectures de plus attendent, et n'arrêtent pas les petites.
+    time.sleep(1)
+    grandes = concurrent.futures.ThreadPoolExecutor(64)
+    attentes = [grandes.submit(attendre_une_place) for _ in range(64)]
+    debut, coupes, pire = time.monotonic(), 0, 0
+    while time.monotonic() < debut + 42:
+        for l in lents:
+            try:
+                coupes += not l.recv(20_000)
+            except OSError:
+                coupes += 1
+        avant = time.monotonic()
+        servies = demander("GET", "/tafarina/petit")[0], demander("HEAD", "/tafarina/petit")[0]
+        pire = max(pire, time.monotonic() - avant if servies == (200, 200) else 999)
+        time.sleep(1)
+        if coupes:
+            break
+    attendre("192 clients lents pendant 42 s : aucun coupé", not coupes, coupes)
+    attendre("192 clients lents : petite lecture et en-têtes servis en moins d'une seconde", pire < 1, pire)
+    issues = [a.result() for a in attentes]
+    attendre("192 clients lents : une grande lecture de plus reçoit SlowDown en 30 s",
+             all(s == 503 and 29 < t < 33 for s, t in issues), issues)
+    for l in lents:
+        l.close()
+    p.terminate()
+    attendre("192 clients lents : arrêt propre", p.wait(10) == 0)
+
+
+def lecteurs_immobiles(dossier):
+    """511 lectures signées que personne ne lit : le service reste joignable, puis se remet."""
+    p, _ = lancer(dossier, SOMPITRA_MAX_OBJECT_MB="50")
+    demander("PUT", "/tafarina/grand", bytes(40 << 20))
+    demander("PUT", "/tafarina/petit", b"x")
+    entetes = "".join(f"{n}: {v}\r\n" for n, v in signer("GET", "/tafarina/grand").items())
+    muets = []
+    for _ in range(511):
+        muets.append(socket.create_connection(("127.0.0.1", PORT)))
+        muets[-1].sendall(f"GET /tafarina/grand HTTP/1.1\r\n{entetes}\r\n".encode())
+    time.sleep(3)
+    debut = time.monotonic()
+    servis = [demander(*d)[0] for d in (("HEAD", "/tafarina/grand"), ("GET", "/tafarina/petit"), ("DELETE", "/tafarina/petit"))]
+    duree = time.monotonic() - debut
+    attendre("511 lecteurs immobiles : en-têtes, petite lecture et suppression servis en moins d'une seconde",
+             servis == [200, 200, 204] and duree < 1, (servis, duree))
+    memoire = int(re.search(r"VmHWM:\s+(\d+)", pathlib.Path(f"/proc/{p.pid}/status").read_text())[1]) // 1024
+    attendre("511 lecteurs immobiles : moins de 300 Mo", memoire < 300, memoire)
+    for m in muets:
+        m.close()
+    time.sleep(1)
+    attendre("511 lecteurs immobiles partis : lecture servie", demander("GET", "/tafarina/grand")[0] == 200)
+    p.terminate()
+    attendre("511 lecteurs immobiles : arrêt propre", p.wait(12) == 0)
 
 
 def client_qui_ne_lit_pas(dossier):
@@ -439,7 +528,7 @@ def coupures(dossier, tours=25):
 
 with tempfile.TemporaryDirectory() as d:
     hostile(d)
-for essai in (deformees, concurrence, places, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas):
+for essai in (deformees, concurrence, places, journal_ferme, journal_lisible, journal_bloque, client_qui_ne_lit_pas, clients_lents, lecteurs_immobiles):
     with tempfile.TemporaryDirectory() as d:
         essai(d)
 with tempfile.TemporaryDirectory() as d:

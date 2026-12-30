@@ -15,6 +15,8 @@ const MAX_SKEW: i64 = 15 * 60;
 pub enum AuthError {
     /// Aucune signature.
     Missing,
+    /// Signature portée par l'adresse, comme dans un lien signé.
+    Link,
     /// Signature d'une autre forme, ou en-tête incomplet.
     Malformed,
     /// Clé d'accès inconnue.
@@ -118,7 +120,8 @@ impl Verifier<'_> {
         now: i64,
     ) -> Result<Option<[u8; 32]>, AuthError> {
         if !headers.contains_key("authorization") {
-            return Err(AuthError::Missing);
+            let link = query.split('&').any(|p| p.starts_with("X-Amz-Signature="));
+            return Err(if link { AuthError::Link } else { AuthError::Missing });
         }
         let auth = header(headers, "authorization").ok_or(AuthError::Malformed)?;
         let rest = auth.strip_prefix("AWS4-HMAC-SHA256").ok_or(AuthError::Malformed)?;
@@ -304,6 +307,7 @@ mod tests {
     #[test]
     fn signature_absente_ou_incomplete() {
         assert_eq!(V.verify("GET", "/", "", &HeaderMap::new(), NOW), Err(AuthError::Missing));
+        assert_eq!(V.verify("GET", "/", "a=b&X-Amz-Signature=00", &HeaderMap::new(), NOW), Err(AuthError::Link));
         for bad in ["Basic YTpi", "AWS4-HMAC-SHA256 ", "AWS4-HMAC-SHA256 Credential=a,Signature=b", "AWS4-HMAC-SHA256 x"] {
             assert_eq!(V.verify("GET", "/", "", &headers(&[("authorization", bad)]), NOW), Err(AuthError::Malformed), "{bad}");
         }
