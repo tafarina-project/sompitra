@@ -4,9 +4,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sompitra::config::{Config, DEFAULT_LISTEN};
+use sompitra::config::{self, Config};
 use sompitra::journal;
-use sompitra::server::{App, serve};
+use sompitra::server::{App, MAX_CONNECTIONS, listen, serve};
 use sompitra::store::{Reader, Store, export_path};
 
 const USAGE: &str = "sompitra                    démarre le service
@@ -42,10 +42,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let config = Config::from_env()?;
+    let config = Config::read(&config::env)?;
     let store = Store::open(&config.data).map_err(|e| format!("dossier {} : {e}", config.data.display()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        // Un fil par connexion au plus, et de quoi répondre au contrôle de santé.
+        .max_blocking_threads(MAX_CONNECTIONS + 16)
         .enable_all()
         .build()
         .map_err(|e| format!("démarrage : {e}"))?;
@@ -53,15 +55,15 @@ fn run() -> Result<(), String> {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
         let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-        let listener =
-            tokio::net::TcpListener::bind(config.listen).await.map_err(|e| format!("écoute sur {} : {e}", config.listen))?;
-        println!(
+        let listener = listen(config.listen).map_err(|e| format!("écoute sur {} : {e}", config.listen))?;
+        // Par le journal : une sortie qui ne s'écrit pas n'empêche pas de démarrer.
+        journal::line(format!(
             "Sompitra {} : seau « {} », région « {} », sur {}",
             env!("CARGO_PKG_VERSION"),
             config.bucket,
             config.region,
             config.listen
-        );
+        ));
         serve(listener, Arc::new(App::new(config, store)), async move {
             tokio::select! { _ = term.recv() => (), _ = int.recv() => () }
         })
@@ -71,13 +73,9 @@ fn run() -> Result<(), String> {
     })
 }
 
-fn data() -> String {
-    std::env::var("SOMPITRA_DATA").unwrap_or_else(|_| "/data".into())
-}
-
 fn walk(mut each: impl FnMut(Reader) -> Result<(), String>) -> Result<(), String> {
-    let dir = data();
-    let store = Store::open_read_only(Path::new(&dir)).map_err(|e| format!("dossier {dir} : {e}"))?;
+    let dir = config::data(&config::env);
+    let store = Store::open_read_only(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?;
     let (mut good, mut bad, mut bytes) = (0u64, 0u64, 0u64);
     store
         .each(|path, reader| {
@@ -90,7 +88,7 @@ fn walk(mut each: impl FnMut(Reader) -> Result<(), String>) -> Result<(), String
                 }
             }
         })
-        .map_err(|e| format!("dossier {dir} : {e}"))?;
+        .map_err(|e| format!("dossier {} : {e}", dir.display()))?;
     println!("{good} objets intacts ({bytes} octets), {bad} en défaut");
     if bad == 0 { Ok(()) } else { Err("des objets sont en défaut".into()) }
 }
@@ -119,8 +117,8 @@ fn export(root: &Path) -> Result<(), String> {
 
 /// L'inverse de l'export : pour reprendre les fichiers d'un autre stockage. Un objet de même clé est remplacé.
 fn import(root: &Path) -> Result<(), String> {
-    let dir = data();
-    let store = Store::open(Path::new(&dir)).map_err(|e| format!("dossier {dir} : {e}"))?;
+    let dir = config::data(&config::env);
+    let store = Store::open(&dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?;
     let (mut count, mut bytes) = (0u64, 0u64);
     store
         .import(root, |card| {
@@ -134,8 +132,7 @@ fn import(root: &Path) -> Result<(), String> {
 
 /// L'image n'a ni shell ni curl : le programme se contrôle lui-même.
 fn health() -> Result<(), String> {
-    let listen = std::env::var("SOMPITRA_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.into());
-    let mut address: std::net::SocketAddr = listen.parse().map_err(|_| format!("SOMPITRA_LISTEN « {listen} » illisible"))?;
+    let mut address = config::listen(&config::env)?;
     if address.ip().is_unspecified() {
         address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     }

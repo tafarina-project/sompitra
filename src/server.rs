@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Sleep, sleep, timeout};
 
@@ -26,10 +27,18 @@ use crate::seats::{Seat, Seats, Work};
 use crate::sigv4::{AuthError, Verifier, percent_decode};
 use crate::store::{Card, MAX_KEY, Store, StoreError};
 
-/// Connexions ouvertes et transferts simultanés. Au-delà, une connexion inutile cède sa place, un
-/// transfert attend.
-const MAX_CONNECTIONS: usize = 512;
-const MAX_TRANSFERS: usize = 64;
+/// Connexions ouvertes. Au-delà, une connexion inutile cède sa place.
+pub const MAX_CONNECTIONS: usize = 512;
+/// Dépôts, et lectures d'objets trop grands pour partir d'un coup. Ils durent autant que le client est lent :
+/// au-delà, le suivant attend. Avec les contrôles et les connexions, de quoi rester sous 1 024 fichiers ouverts,
+/// la limite habituelle d'un programme.
+const MAX_TRANSFERS: usize = 192;
+/// Contrôles d'objets avant envoi, qui occupent le disque et non le client. À part des transferts : des clients
+/// lents ne retiennent donc pas les petites lectures.
+const MAX_CHECKS: usize = 64;
+/// Tampon d'envoi du noyau, qui le double. Sans cette borne il atteint 4 Mo, et le noyau ne redemande des
+/// données qu'une fois un bon tiers vidé : un client lent mais régulier passait pour muet au bout de `IDLE`.
+const SEND_BUFFER: u32 = 256 * 1024;
 /// Un client muet, à la lecture comme à l'écriture, est coupé.
 const IDLE: Duration = Duration::from_secs(30);
 /// Durée de validité d'un contrôle de santé : il écrit sur le disque, et n'importe qui peut le demander.
@@ -43,6 +52,7 @@ pub struct App {
     config: Config,
     store: Store,
     transfers: Arc<Semaphore>,
+    checks: Arc<Semaphore>,
     requests: AtomicU64,
     /// Dernier contrôle de santé. Le verrou n'en laisse courir qu'un à la fois.
     health: Mutex<Option<(Instant, bool)>>,
@@ -147,6 +157,7 @@ struct Failure(StatusCode, &'static str, &'static str);
 impl Failure {
     const NO_KEY: Self = Self(StatusCode::NOT_FOUND, "NoSuchKey", "Cet objet n'existe pas.");
     const BUSY: Self = Self(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Trop de transferts en cours.");
+    const BAD_DIGEST: Self = Self(StatusCode::BAD_REQUEST, "BadDigest", "Le contenu reçu diffère de l'empreinte annoncée.");
     const INTERNAL: Self = Self(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "Erreur interne : voir le journal.");
     const UNSUPPORTED: Self =
         Self(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Cette fonction de S3 n'est pas prise en charge.");
@@ -155,6 +166,7 @@ impl Failure {
 impl From<AuthError> for Failure {
     fn from(e: AuthError) -> Self {
         let (status, code, message) = match e {
+            AuthError::Link => (StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Les liens signés ne sont pas pris en charge."),
             AuthError::Missing => (StatusCode::FORBIDDEN, "AccessDenied", "Requête non signée."),
             AuthError::Malformed => {
                 (StatusCode::BAD_REQUEST, "AuthorizationHeaderMalformed", "Signature illisible, ou région erronée.")
@@ -185,6 +197,9 @@ impl From<StoreError> for Failure {
                 "Le contenu reçu diffère de l'empreinte annoncée.",
             );
         }
+        if matches!(e, StoreError::Md5) {
+            return Self::BAD_DIGEST;
+        }
         journal::error(format!("{e}"));
         Self::INTERNAL
     }
@@ -196,6 +211,7 @@ impl App {
             config,
             store,
             transfers: Arc::new(Semaphore::new(MAX_TRANSFERS)),
+            checks: Arc::new(Semaphore::new(MAX_CHECKS)),
             requests: AtomicU64::new(1),
             health: Mutex::new(None),
         }
@@ -304,14 +320,13 @@ impl App {
         }
     }
 
-    async fn permit(&self) -> Result<OwnedSemaphorePermit, Failure> {
-        match timeout(IDLE, self.transfers.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            _ => Err(Failure::BUSY),
-        }
-    }
-
     async fn put(self: &Arc<Self>, key: String, expected: [u8; 32], req: Request<Incoming>) -> Result<Reply, Failure> {
+        if let Some(sum) = req.headers().get("x-amz-checksum-sha256")
+            && sum.as_bytes() != base64(&expected).as_bytes()
+        {
+            return Err(Failure::BAD_DIGEST);
+        }
+        let md5 = req.headers().get("content-md5").cloned();
         let length = req
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -323,11 +338,10 @@ impl App {
         let content_type = req
             .headers()
             .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| v.len() <= 256)
-            .unwrap_or("application/octet-stream")
+            .map_or(Some("application/octet-stream"), |v| v.to_str().ok().filter(|v| v.len() <= 256))
+            .ok_or(Failure(StatusCode::BAD_REQUEST, "InvalidArgument", "Content-Type : 256 caractères ASCII au plus."))?
             .to_owned();
-        let permit = self.permit().await?;
+        let permit = place(&self.transfers).await.ok_or(Failure::BUSY)?;
 
         let (tx, mut rx) = mpsc::channel::<Bytes>(4);
         let app = self.clone();
@@ -341,6 +355,9 @@ impl App {
             }
             if complete.blocking_recv().is_err() {
                 return Ok(None);
+            }
+            if md5.is_some_and(|m| m.as_bytes() != base64(&writer.md5()).as_bytes()) {
+                return Err(StoreError::Md5);
             }
             writer.commit(&expected).map(Some)
         });
@@ -381,13 +398,13 @@ impl App {
 
     async fn get(self: &Arc<Self>, key: String, body: Option<Work>) -> Result<Reply, Failure> {
         let with_body = body.is_some();
-        let permit = self.permit().await?;
+        // Lire une fiche ne demande presque rien : seul un contenu à contrôler attend son tour.
+        let permit = if with_body { Some(place(&self.checks).await.ok_or(Failure::BUSY)?) } else { None };
         let app = self.clone();
-        let (found, card) = oneshot::channel::<Result<Option<(Card, Option<Vec<u8>>)>, StoreError>>();
-        let (tx, blocks) = mpsc::channel(2);
+        let (found, card) = oneshot::channel::<Result<Option<(Card, Option<Vec<u8>>)>, Failure>>();
+        let (tx, blocks) = mpsc::channel(1);
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             // Le contenu est contrôlé avant le premier octet envoyé : un objet abîmé donne une erreur nette.
             let opened = app.store.read(&key).and_then(|r| match r {
                 Some(mut r) if with_body => r.check().map(|()| Some(r)),
@@ -396,20 +413,25 @@ impl App {
             let mut reader = match opened {
                 Ok(Some(r)) => r,
                 Ok(None) => return drop(found.send(Ok(None))),
-                Err(e) => return drop(found.send(Err(e))),
+                Err(e) => return drop(found.send(Err(e.into()))),
             };
             let small = if with_body { reader.take_small() } else { None };
-            let whole = small.is_some();
-            if found.send(Ok(Some((reader.card.clone(), small)))).is_err() || whole || !with_body {
+            if small.is_some() || !with_body {
+                return drop(found.send(Ok(Some((reader.card, small)))));
+            }
+            let Some(_permit) = runtime.block_on(place(&app.transfers)) else {
+                return drop(found.send(Err(Failure::BUSY)));
+            };
+            // Rendue seulement ici : une lecture qui attend garde son fichier ouvert, et leur nombre doit être borné.
+            drop(permit);
+            if found.send(Ok(Some((reader.card.clone(), None)))).is_err() {
                 return;
             }
             loop {
                 let block = reader.next_block();
                 let last = !matches!(&block, Ok(b) if !b.is_empty());
-                if matches!(&block, Ok(b) if b.is_empty())
-                    || runtime.block_on(tx.send_timeout(block.map(Bytes::from), IDLE)).is_err()
-                    || last
-                {
+                // Pas de délai ici : la connexion coupe elle-même un client muet, et l'envoi échoue alors.
+                if matches!(&block, Ok(b) if b.is_empty()) || tx.blocking_send(block.map(Bytes::from)).is_err() || last {
                     return;
                 }
             }
@@ -441,17 +463,43 @@ impl App {
     }
 }
 
+/// Une place, ou rien si aucune ne se libère à temps.
+async fn place(places: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    timeout(IDLE, places.clone().acquire_owned()).await.ok()?.ok()
+}
+
+/// La forme sous laquelle les clients annoncent une empreinte.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let n = part.iter().fold(0, |n, b| n << 8 | usize::from(*b)) << (8 * (3 - part.len()));
+        for i in 0..4 {
+            out.push(if i <= part.len() { DIGITS[n >> (18 - 6 * i) & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// Écoute à cette adresse, avec le tampon d'envoi dont héritent les connexions.
+pub fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SEND_BUFFER)?;
+    socket.bind(address)?;
+    socket.listen(1024)
+}
+
 /// En-têtes dont l'effet serait perdu en silence : mieux vaut refuser que faire croire.
 fn asks_unsupported(method: &Method, headers: &HeaderMap) -> bool {
     // Les seuls en-têtes propres à S3 qui ne demandent rien, ou rien que Sompitra ne fasse déjà.
-    const HARMLESS: [&str; 7] = [
+    const HARMLESS: [&str; 6] = [
         "x-amz-date",
         "x-amz-content-sha256",
         "x-amz-checksum-",
         "x-amz-sdk-checksum-algorithm",
         "x-amz-user-agent",
         "x-amz-storage-class",
-        "x-amz-expected-bucket-owner",
     ];
     // Un client qui lit par morceaux colle les réponses bout à bout : l'objet rendu en entier à chaque fois
     // donnerait un faux fichier. Une condition ignorée ferait écrire, effacer ou rendre un autre objet.
@@ -534,4 +582,19 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, stop: impl Future<Outpu
     drop(listener);
     closing.send_replace(true);
     let _ = timeout(DRAIN, connections.acquire_many(MAX_CONNECTIONS as u32)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64;
+
+    #[test]
+    fn base64_de_la_norme() {
+        // RFC 4648, § 10.
+        for (raw, text) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE=")]
+        {
+            assert_eq!(base64(raw.as_bytes()), text);
+        }
+        assert_eq!(base64(&[0xfb, 0xff, 0xfe]), "+//+");
+    }
 }

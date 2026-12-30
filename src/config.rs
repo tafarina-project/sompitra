@@ -19,13 +19,33 @@ pub const DEFAULT_LISTEN: &str = "0.0.0.0:3900";
 /// Longueur minimale de la clé secrète : `openssl rand -hex 32` en donne 64.
 const MIN_SECRET: usize = 32;
 
-impl Config {
-    pub fn from_env() -> Result<Self, String> {
-        Self::read(&|name| std::env::var(name).ok())
-    }
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-    pub fn read(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let value = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+/// L'environnement du programme.
+pub fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Un réglage, sans les blancs qui l'entourent. Vide, il vaut absent.
+fn value(get: Env, name: &str) -> Option<String> {
+    get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// Dossier des objets. Le service et les commandes le lisent de la même façon : sinon, une commande pourrait
+/// travailler dans un autre dossier.
+pub fn data(get: Env) -> PathBuf {
+    value(get, "SOMPITRA_DATA").unwrap_or_else(|| "/data".into()).into()
+}
+
+/// Adresse d'écoute.
+pub fn listen(get: Env) -> Result<SocketAddr, String> {
+    let listen = value(get, "SOMPITRA_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.into());
+    listen.parse().map_err(|_| format!("SOMPITRA_LISTEN « {listen} » : adresse:port attendu"))
+}
+
+impl Config {
+    pub fn read(get: Env) -> Result<Self, String> {
+        let value = |name: &str| value(get, name);
         let or = |name: &str, default: &str| value(name).unwrap_or_else(|| default.to_owned());
 
         let access_key = value("SOMPITRA_ACCESS_KEY").ok_or("SOMPITRA_ACCESS_KEY est obligatoire")?;
@@ -48,11 +68,10 @@ impl Config {
         if !valid_bucket(&bucket) {
             return Err(format!("SOMPITRA_BUCKET « {bucket} » : de 3 à 63 minuscules, chiffres ou tirets"));
         }
-        let listen = or("SOMPITRA_LISTEN", DEFAULT_LISTEN);
         let max = or("SOMPITRA_MAX_OBJECT_MB", "100");
         Ok(Self {
-            listen: listen.parse().map_err(|_| format!("SOMPITRA_LISTEN « {listen} » : adresse:port attendu"))?,
-            data: or("SOMPITRA_DATA", "/data").into(),
+            listen: listen(get)?,
+            data: data(get),
             region: or("SOMPITRA_REGION", "us-east-1"),
             bucket,
             access_key,
@@ -90,6 +109,14 @@ mod tests {
         let c = read(&[("SOMPITRA_ACCESS_KEY", "tafarina"), ("SOMPITRA_SECRET_KEY", SECRET)]).unwrap();
         assert_eq!((c.bucket.as_str(), c.region.as_str(), c.max_object), ("tafarina", "us-east-1", 100 << 20));
         assert_eq!(c.listen.port(), 3900);
+    }
+
+    #[test]
+    fn blancs_retires_et_vide_vaut_absent() {
+        let get = |v: &'static str| move |_: &str| Some(v.to_owned());
+        assert_eq!((data(&get("/d\r\n")), data(&get(""))), ("/d".into(), "/data".into()));
+        assert_eq!(listen(&get("127.0.0.1:1\r")).unwrap().port(), 1);
+        assert_eq!(listen(&get(" ")).unwrap().port(), 3900);
     }
 
     #[test]

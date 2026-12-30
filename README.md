@@ -51,9 +51,10 @@ Il n'en dépend pas.
 
 Liste des objets, dépôt en plusieurs parties, liens signés, lecture partielle, métadonnées, versions,
 dépôts et suppressions sous condition, plusieurs seaux ou clés, réplication, HTTPS. Une demande de ce genre
-reçoit une erreur `NotImplemented`, tout comme un dépôt avec `Content-Encoding`, `Content-Disposition` ou
+reçoit une erreur, presque toujours `NotImplemented`, tout comme un dépôt avec `Content-Encoding`, `Content-Disposition` ou
 `Cache-Control`. Seuls sont ignorés, à la lecture, `If-None-Match` et `If-Modified-Since` : l'objet est rendu en
-entier. Le service parle HTTP : le garder sur un réseau interne, ou derrière un proxy qui porte le HTTPS. Le
+entier. Au dépôt, `Content-MD5` et `x-amz-checksum-sha256` sont contrôlés ; les autres sommes, que les SDK ajoutent
+d'eux-mêmes, et la classe de stockage sont ignorées : l'empreinte SHA-256 signée protège déjà le contenu. Le service parle HTTP : le garder sur un réseau interne, ou derrière un proxy qui porte le HTTPS. Le
 HTTPS change la signature de certains clients : voir le [tableau des clients](#brancher-une-application).
 
 ## Essayer
@@ -133,8 +134,15 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `sompitra` | Démarre le service |
 | `sompitra verify` | Relit chaque objet et contrôle son empreinte |
 | `sompitra export <dossier>` | Recopie chaque objet dans un fichier au nom de sa clé |
-| `sompitra import <dossier>` | L'inverse de l'export, service arrêté : range chaque fichier sous la clé de son chemin |
+| `sompitra import <dossier>` | Service arrêté, range chaque fichier sous la clé de son chemin |
 | `sompitra health` | 0 si le service répond et peut écrire ; aussi `GET /health` |
+
+`export` puis `import` ne rendent pas tout : le type de contenu est perdu, et une clé avec un segment vide, `.` ou
+`..` revient sous un autre nom (`a//b` devient `a/%/b`). Pour déplacer ou sauvegarder, copier plutôt le dossier.
+
+**Limites** : 512 connexions, dont 192 dépôts ou grandes lectures à la fois. Au-delà, une demande attend 30 secondes
+au plus, puis reçoit `SlowDown`. Un client qui n'avance plus pendant 30 secondes est coupé ; à 20 Ko par seconde, il ne
+l'est pas.
 
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
 absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
