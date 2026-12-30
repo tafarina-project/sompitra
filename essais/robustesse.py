@@ -224,10 +224,12 @@ def clients_lents(dossier):
         l.connect(("127.0.0.1", PORT))
         entetes = "".join(f"{n}: {v}\r\n" for n, v in signer("GET", "/tafarina/grand").items())
         l.sendall(f"GET /tafarina/grand HTTP/1.1\r\n{entetes}\r\n".encode())
-        l.settimeout(5)
+        l.settimeout(30)
         lents.append(l)
-    # Toutes les places de transfert sont prises : 64 grandes lectures de plus attendent, et n'arrêtent pas les petites.
-    time.sleep(1)
+    # Un premier octet reçu prouve la place prise. Alors 64 grandes lectures de plus attendent, sans arrêter les petites.
+    for l in lents:
+        l.recv(1)
+        l.settimeout(5)
     grandes = concurrent.futures.ThreadPoolExecutor(64)
     attentes = [grandes.submit(attendre_une_place) for _ in range(64)]
     debut, coupes, pire = time.monotonic(), 0, 0
