@@ -24,5 +24,5 @@ n'en reçoivent pas.
 
 - Le service parle HTTP, sans chiffrement : le garder sur un réseau interne, ou derrière un proxy HTTPS.
 - Il n'y a qu'une clé. Qui la possède peut tout lire, tout supprimer et occuper toutes les connexions.
-- Les objets ne sont pas chiffrés sur le disque. Seuls le compte du service et root peuvent les lire, à
-  partir de la version qui suivra la 0.1.1.
+- Les objets ne sont pas chiffrés sur le disque. Depuis la 0.2.0, seuls le compte du service et root
+  peuvent les lire.
