@@ -130,6 +130,7 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 | `SOMPITRA_MAX_OBJECT_MB` | `100` | Taille maximale d'un objet |
 | `SOMPITRA_DATA` | `/data` | Dossier des objets |
 | `SOMPITRA_LISTEN` | `0.0.0.0:3900` | Adresse d'écoute |
+| `SOMPITRA_KEEP_DAYS` | `0` | Jours de [garde](#garder-des-sauvegardes-intactes) des objets déposés, 36500 au plus ; 0 : aucune |
 
 | Commande | Effet |
 |---|---|
@@ -153,6 +154,23 @@ un mélange des deux : renvoyer le dépôt.
 **Sauvegarder** : copier le dossier des objets, même service en marche. Chaque fichier est complet ou
 absent, et `sompitra verify` contrôle la copie. À partir de la version qui suivra la 0.1.1, seuls le compte
 du service (10001 dans l'image) et root peuvent lire ce dossier : lancer la sauvegarde avec l'un des deux.
+
+## Garder des sauvegardes intactes
+
+Avec `SOMPITRA_KEEP_DAYS=30`, un objet déposé ne peut être ni supprimé ni remplacé pendant trente jours : la demande
+reçoit `AccessDenied`. Un programme malveillant qui a volé la clé ne peut donc pas effacer les sauvegardes. Renvoyer
+le même contenu réussit, sans repousser l'échéance.
+
+L'échéance est écrite avec l'objet : changer ou retirer le réglage ne libère pas ce qui est déjà gardé, et n'allonge
+rien. Les objets déposés avant le réglage ne sont pas gardés.
+
+- **Un Sompitra réservé aux sauvegardes** : ne pas l'employer pour les fichiers d'une application qui doit pouvoir
+  les supprimer, par exemple à la demande d'une personne.
+- **Un nom nouveau à chaque sauvegarde**, avec la date : le même nom serait refusé.
+- **Prévoir le disque** : rien ne se libère avant l'échéance, pas même ce qu'un voleur de clé aurait déposé.
+- **Ce que la garde n'empêche pas** : root ou le compte du service peuvent effacer les fichiers, et avancer l'horloge
+  de la machine libère les objets. Mettre ce Sompitra sur une autre machine que celle qu'il protège.
+- L'échéance passée, l'objet reste : c'est à l'application de le supprimer.
 
 ## Garder une copie de secours sur un second serveur
 
@@ -207,7 +225,7 @@ docker run --rm -v "$PWD/target/release/sompitra:/sompitra:ro" sompitra-coupure 
 dotnet run --project essais/sdk-dotnet -- http://127.0.0.1:3900 <clé d'accès> <clé secrète>
 ```
 
-Les choix et leurs raisons : [ADR-0001](docs/decisions/adr-0001-un-moteur-s3-reduit-au-besoin.md).
+Les choix et leurs raisons : [docs/decisions](docs/decisions).
 
 Signaler une faille : [SECURITY.md](SECURITY.md), jamais dans une issue publique.
 
