@@ -77,7 +77,8 @@ def allumer(disque):
             if time.monotonic() > fin or machine.poll() is not None:
                 etat = machine.poll()
                 machine.kill()
-                raise SystemExit(f"ÉCHEC : le service ne démarre pas dans la machine (QEMU : {etat})\n{console()[-4000:]}")
+                etapes = "\n".join(l for l in console().splitlines() if l.startswith("ETAPE")) or "aucune étape : premier programme jamais lancé"
+                raise SystemExit(f"ÉCHEC : le service ne démarre pas dans la machine (QEMU : {etat})\n{etapes}\n--- console\n{console()[-4000:]}")
             time.sleep(0.05)
         fin, dernier = time.monotonic() + 15, None
         while time.monotonic() < fin:
