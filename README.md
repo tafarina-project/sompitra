@@ -19,6 +19,10 @@ Beaucoup d'applications ne demandent à S3 que trois choses : déposer un fichie
 Sompitra fait ces trois choses, dans un seul service, avec un seul dossier à sauvegarder. Il garde les
 fichiers et les rend intacts ; il ne fait rien d'autre. Il est écrit en Rust.
 
+<p align="center">
+  <img src="docs/marque/sompitra-fonctionnement.svg" width="720" alt="Animation. Déposer : l'application envoie un fichier, Sompitra contrôle son empreinte, l'écrit sur le disque, puis confirme. Relire : l'empreinte est contrôlée avant de rendre le fichier. Supprimer : le fichier est effacé du disque, puis la suppression est confirmée." />
+</p>
+
 > En malgache, *sompitra* est le silo où l'on garde la récolte.
 
 > **Jeune** : première version en décembre 2026. Les essais couvrent les arrêts brutaux du service, le disque plein

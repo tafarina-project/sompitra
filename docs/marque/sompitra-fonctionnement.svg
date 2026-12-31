@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 350" width="720" height="350" role="img" aria-labelledby="t d">
+<title id="t">Fonctionnement de Sompitra</title>
+<desc id="d">Une application dépose un fichier : Sompitra en contrôle l'empreinte, l'écrit sur le disque, puis confirme. Elle le relit : l'empreinte est contrôlée avant de le rendre. Elle le supprime : le fichier est effacé du disque.</desc>
+<style>
+text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;fill:#f2f4f8;text-anchor:middle}
+.onglet{font-size:21px;font-weight:600}.nom{font-size:18px}.legende{font-size:20px}
+.trait,.mobile,.scene,.controle{opacity:0}
+@media (prefers-reduced-motion:no-preference){
+.anime{animation:15s ease-in-out infinite}
+.fixe{opacity:0}
+@keyframes trajet{0%{transform:translateX(115px);opacity:0}2%{transform:translateX(115px);opacity:1}6%{transform:translateX(115px);opacity:1}12%{transform:translateX(360px);opacity:1}18%{transform:translateX(360px);opacity:1}23.33%{transform:translateX(605px);opacity:1}24%{transform:translateX(605px);opacity:0}40.67%{transform:translateX(605px);opacity:0}41.33%{transform:translateX(605px);opacity:1}46.67%{transform:translateX(360px);opacity:1}52.67%{transform:translateX(360px);opacity:1}58.67%{transform:translateX(115px);opacity:1}64.67%{transform:translateX(115px);opacity:1}66.67%{transform:translateX(115px);opacity:0}100%{transform:translateX(115px);opacity:0}}
+@keyframes garde{0%{opacity:0}22.67%{opacity:0}23.33%{opacity:1}83.33%{opacity:1}86.67%{opacity:0}100%{opacity:0}}
+@keyframes accord{0%{transform:translateX(360px);opacity:0}24.67%{transform:translateX(360px);opacity:0}25%{transform:translateX(360px);opacity:1}29.33%{transform:translateX(115px);opacity:1}32%{transform:translateX(115px);opacity:1}33.33%{transform:translateX(115px);opacity:0}34%{transform:translateX(360px);opacity:0}87.33%{transform:translateX(360px);opacity:0}87.67%{transform:translateX(360px);opacity:1}92%{transform:translateX(115px);opacity:1}98%{transform:translateX(115px);opacity:1}99.67%{transform:translateX(115px);opacity:0}100%{transform:translateX(360px);opacity:0}}
+@keyframes demande{0%{transform:translateX(115px);opacity:0}34%{transform:translateX(115px);opacity:0}34.67%{transform:translateX(115px);opacity:1}39.33%{transform:translateX(360px);opacity:1}39.67%{transform:translateX(360px);opacity:0}100%{transform:translateX(360px);opacity:0}}
+@keyframes retrait{0%{transform:translateX(115px);opacity:0}68%{transform:translateX(115px);opacity:0}69.33%{transform:translateX(115px);opacity:1}72%{transform:translateX(115px);opacity:1}77.33%{transform:translateX(360px);opacity:1}78.67%{transform:translateX(360px);opacity:1}83.33%{transform:translateX(605px);opacity:1}86%{transform:translateX(605px);opacity:1}86.67%{transform:translateX(605px);opacity:0}100%{transform:translateX(605px);opacity:0}}
+@keyframes controle{0%{opacity:0}11.33%{opacity:0}12.67%{opacity:1}17.33%{opacity:1}18.67%{opacity:0}46%{opacity:0}47.33%{opacity:1}52%{opacity:1}53.33%{opacity:0}100%{opacity:0}}
+@keyframes un{0%{opacity:1}31.67%{opacity:1}33.33%{opacity:0}100%{opacity:0}}
+@keyframes deux{0%{opacity:0}33.33%{opacity:0}35%{opacity:1}65%{opacity:1}66.67%{opacity:0}100%{opacity:0}}
+@keyframes trois{0%{opacity:0}66.67%{opacity:0}68.33%{opacity:1}98.33%{opacity:1}100%{opacity:0}}
+@keyframes o1{0%{opacity:1}31.67%{opacity:1}33.33%{opacity:0.5}100%{opacity:0.5}}
+@keyframes o2{0%{opacity:0.5}33.33%{opacity:0.5}35%{opacity:1}65%{opacity:1}66.67%{opacity:0.5}100%{opacity:0.5}}
+@keyframes o3{0%{opacity:0.5}66.67%{opacity:0.5}68.33%{opacity:1}98.33%{opacity:1}100%{opacity:0.5}}
+}
+</style>
+<rect x=".5" y=".5" width="719" height="349" rx="16" fill="#0b1530" stroke="#2b3a5e"/>
+<g class="onglet">
+<text class="anime" style="animation-name:o1" x="160" y="44">1. Déposer</text>
+<text class="anime" style="animation-name:o2" x="360" y="44">2. Relire</text>
+<text class="anime" style="animation-name:o3" x="560" y="44">3. Supprimer</text>
+</g>
+<g fill="#2fe0b5">
+<rect class="trait anime" style="animation-name:un" x="110" y="56" width="100" height="3" rx="1.5"/>
+<rect class="trait anime" style="animation-name:deux" x="310" y="56" width="100" height="3" rx="1.5"/>
+<rect class="trait anime" style="animation-name:trois" x="510" y="56" width="100" height="3" rx="1.5"/>
+</g>
+<path stroke="#40527c" stroke-width="3" stroke-dasharray="2 9" stroke-linecap="round" d="M192 190H290M430 190H528"/>
+<g fill="#16233f" stroke="#40527c" stroke-width="2">
+<rect x="45" y="118" width="140" height="120" rx="10"/><path d="M45 140H185"/>
+<path d="M535 132V224C535 246 675 246 675 224V132"/><ellipse cx="605" cy="132" rx="70" ry="16"/>
+</g>
+<g fill="#40527c"><circle cx="59" cy="129" r="4"/><circle cx="73" cy="129" r="4"/><circle cx="87" cy="129" r="4"/></g>
+<g transform="translate(605 190)"><g class="anime" style="animation-name:garde"><path fill="#f2f4f8" d="M-17-22H7L17-12V22H-17Z"/><path fill="#9fb0cc" d="M7-22V-12H17Z"/><path stroke="#5a6b8c" stroke-width="3" d="M-9-3H9M-9 5H9M-9 13H3"/></g></g>
+<g transform="translate(0 190)">
+<g class="mobile anime" style="animation-name:trajet"><path fill="#f2f4f8" d="M-17-22H7L17-12V22H-17Z"/><path fill="#9fb0cc" d="M7-22V-12H17Z"/><path stroke="#5a6b8c" stroke-width="3" d="M-9-3H9M-9 5H9M-9 13H3"/></g>
+<g class="mobile anime" style="animation-name:demande"><circle r="9" fill="#b9c5dc"/></g>
+<g class="mobile anime" style="animation-name:accord"><circle r="17" fill="#2fe0b5"/><path fill="none" stroke="#0b1530" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M-8 0L-2 6L8-6"/></g>
+<g class="mobile anime" style="animation-name:retrait"><circle r="17" fill="#ff9d8a"/><path stroke="#0b1530" stroke-width="4" stroke-linecap="round" d="M-6-6L6 6M6-6L-6 6"/></g>
+</g>
+<g transform="translate(290.4 108) scale(2.9)">
+<path fill="#0b1530" d="M24 3L43 16V20H39V41A4 4 0 0 1 35 45H13A4 4 0 0 1 9 41V20H5V16Z"/>
+<path fill="#f2f4f8" d="M24 3L43 16V20H5V16ZM9 30.5H39V35.5H9ZM9 38H39V41A4 4 0 0 1 35 45H13A4 4 0 0 1 9 41Z"/>
+<path fill="#2fe0b5" d="M9 22.5H39V28H9Z"/>
+</g>
+<g class="controle anime" style="animation-name:controle"><rect x="303" y="166" width="114" height="30" rx="8" fill="#2fe0b5"/><text x="360" y="187" style="font-size:18px;font-weight:700;fill:#0b1530">SHA-256</text></g>
+<g class="nom"><text x="115" y="272">Application</text><text x="360" y="272">Sompitra</text><text x="605" y="272">Disque</text></g>
+<g class="legende">
+<text class="fixe" x="360" y="322">Déposer, relire, supprimer : rien d'autre.</text>
+<text class="scene anime" style="animation-name:un" x="360" y="322">Confirmé une fois le fichier écrit sur le disque.</text>
+<text class="scene anime" style="animation-name:deux" x="360" y="322">Empreinte contrôlée avant de rendre le fichier.</text>
+<text class="scene anime" style="animation-name:trois" x="360" y="322">Fichier effacé du disque, puis confirmé.</text>
+</g>
+</svg>
