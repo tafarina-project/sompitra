@@ -142,7 +142,7 @@ Un autre client peut convenir : l'essayer d'abord. Ce qui manque donne une erreu
 |---|---|
 | `sompitra` | Démarre le service |
 | `sompitra verify` | Relit chaque objet et contrôle son empreinte |
-| `sompitra export <dossier>` | Recopie chaque objet dans un fichier au nom de sa clé |
+| `sompitra export <dossier>` | Recopie chaque objet dans un fichier au nom de sa clé, que seul le compte qui exporte peut lire |
 | `sompitra import <dossier>` | Service arrêté, range chaque fichier sous la clé de son chemin |
 | `sompitra health` | 0 si le service répond et peut écrire ; aussi `GET /health` |
 
@@ -171,7 +171,8 @@ Avec `SOMPITRA_CHECK_HOURS`, le service relit tous les objets au démarrage puis
 seconde en moyenne. Un objet abîmé va au journal et dans `sompitra_objects_damaged` avant que quelqu'un le demande.
 À surveiller : `sompitra_objects_damaged` au-dessus de zéro, `sompitra_disk_free_bytes` qui baisse, et les réponses
 `5xx` de `sompitra_requests_total`. Surveiller aussi l'âge de `sompitra_check_end_time_seconds` : une relecture
-interrompue, dite au journal, ne le met pas à jour.
+interrompue, dite au journal, ne le met pas à jour. Un sous-dossier illisible compte pour un seul objet en défaut, quel
+que soit le nombre d'objets qu'il contient : le journal le dit.
 
 ## Garder des sauvegardes intactes
 

@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use sompitra::config::{self, Config};
 use sompitra::journal;
 use sompitra::server::{App, MAX_CONNECTIONS, check_regularly, listen, serve, serve_report};
-use sompitra::store::{Reader, Store, export_path};
+use sompitra::store::{Reader, Store, export_path, private_dir, private_file};
 
 const USAGE: &str = "sompitra                    démarre le service
 sompitra verify             relit chaque objet et contrôle son empreinte
@@ -106,12 +107,11 @@ fn verify() -> Result<(), String> {
     walk(|_| Ok(()))
 }
 
+/// Les copies sont, comme les objets, réservées au compte qui exporte.
 fn export(root: &Path) -> Result<(), String> {
     walk(|mut reader| {
         let path = export_path(root, &reader.card.key);
-        let copy = |reader: &mut Reader| -> std::io::Result<()> {
-            std::fs::create_dir_all(path.parent().unwrap_or(root))?;
-            let mut file = std::fs::File::create_new(&path)?;
+        let mut copy = |file: &mut std::fs::File| -> std::io::Result<()> {
             loop {
                 let block = reader.next_block()?;
                 if block.is_empty() {
@@ -120,7 +120,10 @@ fn export(root: &Path) -> Result<(), String> {
                 file.write_all(&block)?;
             }
         };
-        copy(&mut reader).map_err(|e| format!("export vers {} : {e}", path.display()))
+        let made = private_dir(path.parent().unwrap_or(root)).and_then(|()| private_file(&path));
+        // Interrompue, une copie porterait le nom d'un objet entier. Un fichier qui était déjà là n'est pas touché.
+        made.and_then(|mut file| copy(&mut file).inspect_err(|_| drop(std::fs::remove_file(&path))))
+            .map_err(|e| format!("export vers {} : {e}", path.display()))
     })
 }
 
@@ -142,13 +145,20 @@ fn import(root: &Path) -> Result<(), String> {
 
 /// L'image n'a ni shell ni curl : le programme se contrôle lui-même.
 fn health() -> Result<(), String> {
-    let mut address = config::listen(&config::env)?;
-    if address.ip().is_unspecified() {
-        address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
-    }
+    let address = config::listen(&config::env)?;
+    let connect = |address: SocketAddr| TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    let local = |ip: std::net::IpAddr| SocketAddr::new(ip, address.port());
     let ask = || -> std::io::Result<String> {
-        let mut s = std::net::TcpStream::connect(address)?;
+        let mut s = match address {
+            a if !a.ip().is_unspecified() => connect(a)?,
+            SocketAddr::V4(_) => connect(local(Ipv4Addr::LOCALHOST.into()))?,
+            // Selon la machine, `[::]` ne reçoit pas l'IPv4, ou l'adresse locale n'existe qu'en IPv4.
+            SocketAddr::V6(_) => {
+                connect(local(Ipv6Addr::LOCALHOST.into())).or_else(|_| connect(local(Ipv4Addr::LOCALHOST.into())))?
+            }
+        };
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.set_write_timeout(Some(Duration::from_secs(5)))?;
         s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
         let mut answer = String::new();
         s.read_to_string(&mut answer)?;

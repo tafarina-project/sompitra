@@ -353,12 +353,19 @@ impl App {
     }
 
     async fn put(self: &Arc<Self>, key: String, expected: [u8; 32], req: Request<Incoming>) -> Result<Reply, Failure> {
-        if let Some(sum) = req.headers().get("x-amz-checksum-sha256")
+        // Aucun fichier ne peut porter ce nom : l'objet ne pourrait pas être exporté. Lire et supprimer restent permis.
+        if key.contains('\0') {
+            return Err(Failure(StatusCode::BAD_REQUEST, "InvalidURI", "Une clé ne peut pas contenir d'octet nul."));
+        }
+        if let Some(sum) = only(req.headers(), "x-amz-checksum-sha256")?
             && sum.as_bytes() != base64(&expected).as_bytes()
         {
             return Err(Failure::BAD_DIGEST);
         }
-        let md5 = req.headers().get("content-md5").cloned();
+        let md5 = only(req.headers(), "content-md5")?.cloned();
+        if md5.as_ref().is_some_and(|m| !looks_like_md5(m.as_bytes())) {
+            return Err(Failure(StatusCode::BAD_REQUEST, "InvalidDigest", "Content-MD5 illisible."));
+        }
         let length = req
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -367,9 +374,7 @@ impl App {
         if length > self.config.max_object {
             return Err(Failure(StatusCode::BAD_REQUEST, "EntityTooLarge", "Objet plus grand que la taille permise."));
         }
-        let content_type = req
-            .headers()
-            .get(header::CONTENT_TYPE)
+        let content_type = only(req.headers(), "content-type")?
             .map_or(Some("application/octet-stream"), |v| v.to_str().ok().filter(|v| v.len() <= 256))
             .ok_or(Failure(StatusCode::BAD_REQUEST, "InvalidArgument", "Content-Type : 256 caractères ASCII au plus."))?
             .to_owned();
@@ -434,7 +439,11 @@ impl App {
         let (app, first_key) = (self.clone(), key.clone());
         let first = self.quick(move || {
             let Some(mut r) = app.store.read(&first_key)? else { return Ok(None) };
-            let small = if with_body && r.is_small() { r.check().map(|()| r.take_small())? } else { None };
+            // Un petit contenu est déjà lu : HEAD le contrôle aussi. D'un grand objet, HEAD ne contrôle que la fiche.
+            if r.is_small() {
+                r.check()?;
+            }
+            let small = if with_body { r.take_small() } else { None };
             Ok(Some((r.card, small)))
         });
         let (mut card, mut small) = first.await?.ok_or(Failure::NO_KEY)?;
@@ -517,6 +526,20 @@ impl App {
 /// Une place, ou rien si aucune ne se libère à temps.
 async fn place(places: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     timeout(IDLE, places.clone().acquire_owned()).await.ok()?.ok()
+}
+
+/// Un en-tête donné une seule fois, ou absent. Répété, il est ambigu : refusé.
+fn only<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a HeaderValue>, Failure> {
+    let mut all = headers.get_all(name).iter();
+    match (all.next(), all.next()) {
+        (one, None) => Ok(one),
+        _ => Err(Failure(StatusCode::BAD_REQUEST, "InvalidArgument", "En-tête donné plusieurs fois.")),
+    }
+}
+
+/// Seize octets en base64 : de quoi refuser un en-tête illisible avant de recevoir le corps.
+fn looks_like_md5(text: &[u8]) -> bool {
+    text.len() == 24 && text.ends_with(b"==") && text[..22].iter().all(|b| b.is_ascii_alphanumeric() || b"+/".contains(b))
 }
 
 /// La forme sous laquelle les clients annoncent une empreinte.
