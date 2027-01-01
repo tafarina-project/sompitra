@@ -93,12 +93,12 @@ pub struct Store {
 }
 
 /// Crée un dossier que seul le compte du service peut ouvrir, quel que soit l'umask.
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub fn private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// Crée un fichier que seul le compte du service peut lire. Échoue s'il existe déjà.
-fn private_file(path: &Path) -> io::Result<File> {
+pub fn private_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
@@ -152,6 +152,11 @@ fn unreadable(e: &StoreError) -> bool {
     }
 }
 
+/// La même erreur, qui dit où.
+fn at(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{} : {e}", path.display()))
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -178,12 +183,20 @@ impl Store {
         close_to_others(&store.tmp)?;
         close_to_others(&store.objects)?;
         for i in 0..=255u8 {
-            private_dir(&store.objects.join(hex(&[i])))?;
+            let shard = store.objects.join(hex(&[i]));
+            private_dir(&shard).map_err(|e| at(&shard, &e))?;
         }
         sync_dir(&store.objects)?;
         sync_dir(root)?;
         for entry in fs::read_dir(&store.tmp)? {
-            fs::remove_file(entry?.path())?;
+            let entry = entry?;
+            let path = entry.path();
+            // Sompitra n'y crée que des fichiers : un dossier est à quelqu'un d'autre. Il ne gêne pas, il reste.
+            if entry.file_type()?.is_dir() {
+                journal::error(format!("{} : dossier étranger à Sompitra, laissé en place", path.display()));
+                continue;
+            }
+            fs::remove_file(&path).map_err(|e| at(&path, &e))?;
         }
         Ok(Self { _lock: Some(lock), ..store })
     }
@@ -214,19 +227,25 @@ impl Store {
 
     /// Le dossier accepte-t-il une écriture ? Pour le contrôle de santé.
     pub fn writable(&self) -> io::Result<()> {
-        let probe = self.tmp_path();
-        let written = private_file(&probe)?.write_all(b"ok");
+        let (probe, mut file) = self.tmp_file()?;
+        let written = file.write_all(b"ok");
         // Disque plein : le fichier est créé mais ne s'écrit pas. Il s'efface dans tous les cas.
         written.and(fs::remove_file(probe))
     }
 
-    fn tmp_path(&self) -> PathBuf {
-        self.tmp.join(self.next.fetch_add(1, Ordering::Relaxed).to_string())
+    /// Un fichier neuf dans `tmp`. Un nom déjà pris, par un dossier étranger par exemple, est sauté.
+    fn tmp_file(&self) -> io::Result<(PathBuf, File)> {
+        loop {
+            let path = self.tmp.join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
+            match private_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                made => return made.map(|file| (path, file)),
+            }
+        }
     }
 
     pub fn writer(&self, key: &str, content_type: &str) -> io::Result<Writer> {
-        let tmp = self.tmp_path();
-        let file = private_file(&tmp)?;
+        let (tmp, file) = self.tmp_file()?;
         Ok(Writer {
             file,
             tmp: Some(tmp),
@@ -272,11 +291,32 @@ impl Store {
         Ok(existed)
     }
 
-    /// Passe sur chaque objet, contenu contrôlé. Un objet supprimé entre-temps est ignoré.
+    /// Passe sur chaque objet, contenu contrôlé. Un objet supprimé entre-temps est ignoré. Un dossier illisible ou un
+    /// fichier étranger compte pour un défaut, et n'empêche pas de contrôler les autres objets.
     pub fn each(&self, mut f: impl FnMut(&Path, Result<Reader, StoreError>)) -> io::Result<()> {
+        let unread = |e: &io::Error| StoreError::Io(io::Error::new(e.kind(), format!("dossier entier non contrôlé : {e}")));
         for shard in fs::read_dir(&self.objects)? {
-            for entry in fs::read_dir(shard?.path())? {
-                let path = entry?.path();
+            let shard = shard?.path();
+            let entries = match fs::read_dir(&shard) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    f(&shard, Err(unread(&e)));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let (path, kind) = match entry {
+                    Ok(entry) => (entry.path(), entry.file_type()),
+                    Err(e) => {
+                        f(&shard, Err(unread(&e)));
+                        break;
+                    }
+                };
+                // Ouvrir un tube sans écrivain attendrait sans fin.
+                if kind.is_ok_and(|k| !k.is_file() && !k.is_symlink()) {
+                    f(&path, Err(StoreError::Damaged("ce n'est pas un fichier".into())));
+                    continue;
+                }
                 let file = match File::open(&path) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     other => other,
@@ -682,6 +722,42 @@ mod tests {
         store.each(|_, r| results.push(r.is_ok())).unwrap();
         results.sort();
         assert_eq!(results, [false, true]);
+    }
+
+    #[test]
+    fn une_entree_etrangere_n_arrete_ni_le_controle_ni_le_demarrage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for i in 0..20 {
+            put(&store, &i.to_string(), b"x");
+        }
+        drop(store);
+        fs::write(dir.path().join("objects/.DS_Store"), b"x").unwrap();
+        for name in ["tmp/autre", "tmp/0", "tmp/1", "objects/00/dossier"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let socket = dir.path().join("objects/00/prise");
+        let _socket = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        fs::write(dir.path().join("tmp/7"), b"reste").unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(tmp_files(dir.path()), 3);
+        // Les noms « 0 » et « 1 » sont pris par des dossiers : ni la santé ni un dépôt n'en souffrent.
+        store.writable().unwrap();
+        put(&store, "0", b"x");
+        let (mut good, mut bad) = (0, Vec::new());
+        store.each(|path, r| if r.is_ok() { good += 1 } else { bad.push(path.to_owned()) }).unwrap();
+        bad.sort();
+        let strangers = ["objects/.DS_Store", "objects/00/dossier", "objects/00/prise"].map(|n| dir.path().join(n));
+        assert_eq!((good, bad), (20, strangers.to_vec()));
+    }
+
+    #[test]
+    fn un_fichier_a_la_place_d_un_dossier_est_nomme() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("objects")).unwrap();
+        fs::write(dir.path().join("objects/ab"), b"x").unwrap();
+        let e = Store::open(dir.path()).err().unwrap().to_string();
+        assert!(e.contains("objects/ab"), "{e}");
     }
 
     #[test]

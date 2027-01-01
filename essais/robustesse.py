@@ -71,6 +71,15 @@ def hostile(dossier):
         attendre(f"dépôt : {nom} faux refusé", s == 400 and b"BadDigest" in r, s)
     s, _ = demander("PUT", "/tafarina/k", b"abime", {"Content-Type": "a" * 257})
     attendre("dépôt : Content-Type trop long refusé", s == 400, s)
+    s, r = demander("PUT", "/tafarina/k", b"abime", {"Content-MD5": "illisible"})
+    attendre("dépôt : Content-MD5 illisible refusé", s == 400 and b"InvalidDigest" in r, s)
+    bon, faux = (base64.b64encode(hashlib.md5(c).digest()).decode() for c in (b"preuve", b"autre"))
+    for nom, valeurs in (("Content-MD5", (bon, faux)), ("Content-Type", ("a/b", "c/d"))):
+        entetes = "".join(f"{k}: {v}\r\n" for k, v in [*signer("PUT", "/tafarina/k", b"preuve").items(), *((nom, v) for v in valeurs)])
+        r = brut(f"PUT /tafarina/k HTTP/1.1\r\n{entetes}Connection: close\r\nContent-Length: 6\r\n\r\npreuve".encode())
+        attendre(f"dépôt : {nom} répété refusé", r.startswith(b"HTTP/1.1 400"), r[:30])
+    statuts = [demander(m, "/tafarina/a%00b", b"x")[0] for m in ("PUT", "GET", "DELETE")]
+    attendre("octet nul dans une clé : dépôt refusé, lecture et suppression permises", statuts == [400, 404, 204], statuts)
     lien = brut(b"GET /tafarina/k?X-Amz-Signature=00 HTTP/1.1\r\nHost: x\r\n\r\n")
     attendre("lien signé : dit non pris en charge", lien.startswith(b"HTTP/1.1 501"), lien[:30])
     sans = {"empreinte": "UNSIGNED-PAYLOAD"}
@@ -118,6 +127,7 @@ def hostile(dossier):
     sain = objet.read_bytes()
     objet.write_bytes(b"P" + sain[1:])
     attendre("objet abîmé sur le disque : 500, pas un faux contenu", demander("GET", "/tafarina/k")[0] == 500)
+    attendre("objet abîmé : HEAD le dit aussi", demander("HEAD", "/tafarina/k")[0] == 500)
     attendre("verify le signale", subprocess.run([BINAIRE, "verify"], env=env, capture_output=True).returncode == 1)
     objet.write_bytes(sain)
     os.chmod(f"{dossier}/tmp", 0o500)
@@ -129,6 +139,7 @@ def hostile(dossier):
     with tempfile.TemporaryDirectory() as sortie:
         attendre("export", subprocess.run([BINAIRE, "export", sortie], env=env, stdout=subprocess.DEVNULL).returncode == 0)
         attendre("fichier exporté sous sa clé", pathlib.Path(sortie, "k").read_bytes() == b"preuve")
+        attendre("fichier exporté réservé à son compte", pathlib.Path(sortie, "k").stat().st_mode & 0o777 == 0o600)
     p.send_signal(signal.SIGTERM)
     attendre("arrêt propre", p.wait(10) == 0)
 
@@ -449,6 +460,10 @@ def disque_plein(petit):
                 pass
         attendre("plus un octet : service déclaré indisponible", sante() == 1 and sante() == 1)
         attendre("plus un octet : lecture servie", demander("GET", "/tafarina/0") == (200, gros))
+        copie = pathlib.Path(petit, "copie")
+        s = subprocess.run([BINAIRE, "export", str(copie)], env=env, capture_output=True).returncode
+        attendre("plus un octet : export en échec, sans fichier tronqué", s == 1 and not list(copie.glob("*")), s)
+        shutil.rmtree(copie, ignore_errors=True)
         attendre("plus un octet : aucun reste", not restes(), restes())
         attendre("plus un octet : suppression", demander("DELETE", "/tafarina/1")[0] == 204)
         bouchon.unlink()
